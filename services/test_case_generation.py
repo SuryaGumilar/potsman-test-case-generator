@@ -16,6 +16,9 @@ import logging
 import os
 import re
 from typing import Any, Protocol
+from dotenv import load_dotenv
+
+load_dotenv()
 
 import httpx
 
@@ -48,22 +51,15 @@ class LLMClient(Protocol):
 class OpenAIClient:
     """
     Calls an OpenAI-compatible ``/chat/completions`` endpoint.
-
-    Configuration is read from environment variables:
-
-    - ``OPENAI_API_KEY``   — required.
-    - ``OPENAI_BASE_URL``  — defaults to ``https://api.openai.com/v1``.
-    - ``OPENAI_MODEL``     — defaults to ``gpt-4o-mini``.
-    - ``OPENAI_TIMEOUT``   — request timeout in seconds (default 60).
     """
 
     def __init__(self) -> None:
-        self._api_key: str = os.getenv("OPENAI_API_KEY", "")
+        self._api_key: str = os.getenv("AI_API_KEY")
         self._base_url: str = os.getenv(
-            "OPENAI_BASE_URL", "https://api.openai.com/v1"
+            "AI_BASE_URL"
         ).rstrip("/")
-        self._model: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        self._timeout: float = float(os.getenv("OPENAI_TIMEOUT", "60"))
+        self._model: str = os.getenv("AI_MODEL")
+        self._timeout: float = float(os.getenv("AI_TIMEOUT"))
 
     async def __call__(
         self, system_prompt: str, user_prompt: str

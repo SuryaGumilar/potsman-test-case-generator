@@ -126,8 +126,7 @@ class CollectionBuilder:
             "_postman_id": str(uuid.uuid4()),
             "name": name,
             "description": (
-                "Auto-generated Postman test collection with "
-                "AI-powered pre-request and test scripts."
+                "Generated Postman test cases collection"
             ),
             "schema": _SCHEMA_URL,
         }
@@ -180,11 +179,11 @@ class CollectionBuilder:
         """
         Build a Postman ``request`` object with method, URL, and headers.
 
-        Path-template variables (``{varName}``) are translated to
-        Postman's ``:varName`` path-variable syntax and also listed
-        in the ``url.variable`` array.
+        Path-template variables (``{varName}`` or ``:varName``) are
+        translated to Postman's ``{{varName}}`` double-curly-bracket
+        syntax so that Postman can properly resolve them.
         """
-        # Break path into segments, converting {var} → :var
+        # Break path into segments, converting {var} or :var → {{var}}
         raw_segments = [s for s in path.strip("/").split("/") if s]
         url_segments: list[str] = []
         path_variables: list[dict[str, str]] = []
@@ -192,8 +191,18 @@ class CollectionBuilder:
         for seg in raw_segments:
             match = _PATH_VAR_RE.fullmatch(seg)
             if match:
+                # Segment is {varName}
                 var_name = match.group(1)
-                url_segments.append(f":{var_name}")
+                url_segments.append(f"{{{{{var_name}}}}}")
+                path_variables.append({
+                    "key": var_name,
+                    "value": "",
+                    "description": f"Path variable '{var_name}'",
+                })
+            elif seg.startswith(":"):
+                # Segment is :varName
+                var_name = seg[1:]
+                url_segments.append(f"{{{{{var_name}}}}}")
                 path_variables.append({
                     "key": var_name,
                     "value": "",
@@ -202,8 +211,12 @@ class CollectionBuilder:
             else:
                 url_segments.append(seg)
 
+        # Build the raw URL with {{var}} syntax for path variables
+        postman_path = _PATH_VAR_RE.sub(r"{{\1}}", path)
+        postman_path = re.sub(r":(\w+)", r"{{\1}}", postman_path)
+
         url_obj: dict[str, Any] = {
-            "raw": f"{base_url}{path}",
+            "raw": f"{base_url}{postman_path}",
             "host": [base_url],
             "path": url_segments,
         }
@@ -265,13 +278,13 @@ class CollectionBuilder:
     @staticmethod
     def _resolve_base_url(environment: dict[str, Any] | None) -> str:
         """
-        Extract the ``base_url`` value from the environment dict,
-        or return a Postman variable placeholder.
+        Always return the Postman variable placeholder ``{{base_url}}``
+        so that every request in the collection references the
+        environment variable rather than hard-coding the server URL.
+
+        The actual server URL is stored inside the environment's
+        ``base_url`` value and will be resolved by Postman at runtime.
         """
-        if environment:
-            for var in environment.get("values", []):
-                if var.get("key") == "base_url":
-                    return var.get("value", "{{base_url}}")
         return "{{base_url}}"
 
     @staticmethod

@@ -6,6 +6,7 @@ Collection and Environment JSON files.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import yaml
@@ -240,6 +241,15 @@ async def generate_tests(
         prompt = prompt_prep.prepare(endpoint)
         test_case = await _generate_with_retries(endpoint, prompt)
         generated_cases.append(test_case)
+
+        # Cooldown between LLM calls to avoid rate-limiting
+        if i < len(endpoints):
+            logger.info(
+                "Waiting 15 s before processing next endpoint (%d/%d done)…",
+                i,
+                len(endpoints),
+            )
+            await asyncio.sleep(15)
 
     logger.info(
         "Generated test scripts for %d/%d endpoints.",

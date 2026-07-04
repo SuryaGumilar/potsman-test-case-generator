@@ -90,14 +90,23 @@ class PromptPreparation:
             "## Rules\n"
             "1. Write idiomatic JavaScript that runs inside the Postman Sandbox.\n"
             "2. In the **pre_request_script**, set up any dynamic variables using\n"
-            "   `pm.environment.set(...)` or `pm.variables.set(...)`.  If nothing\n"
-            "   needs to be set up, return an empty string.\n"
+            "   `pm.environment.set(...)` or `pm.variables.set(...)`.  If the\n"
+            "   endpoint path contains path variables (e.g. `{user_id}`), assume\n"
+            "   they are already stored as Postman environment variables by a\n"
+            "   previous request's post_request_script.  Do NOT hardcode sample\n"
+            "   IDs — the path variables in the URL template will be resolved\n"
+            "   automatically from the environment.  If nothing needs to be set\n"
+            "   up, return an empty string.\n"
             "3. In the **post_request_script**, write `pm.test(...)` assertions that:\n"
             "   - Verify the HTTP status code.\n"
             "   - Validate the response body schema/structure where applicable.\n"
             "   - Check important header values when relevant.\n"
             "   - Store response values (e.g. IDs) into environment variables\n"
-            "     for downstream requests when applicable.\n"
+            "     using `pm.environment.set(\"variable_name\", value)` so that\n"
+            "     downstream requests can reference them as `{{variable_name}}`\n"
+            "     in the URL path.  The variable name MUST match the path\n"
+            "     parameter name used by downstream endpoints (e.g. store\n"
+            "     `user_id` if a later endpoint uses `/users/{user_id}`).\n"
             "4. Do NOT use `require()`, `eval()`, or any Node.js-specific API.\n"
             "5. Keep scripts concise and well-commented.\n\n"
             "## Output format\n"
@@ -152,7 +161,7 @@ class PromptPreparation:
                 if schema_obj.raw:
                     sections.append(
                         "```json\n"
-                        + json.dumps(schema_obj.raw, indent=2)
+                        + json.dumps(schema_obj.raw, indent=2, default=str)
                         + "\n```"
                     )
 
