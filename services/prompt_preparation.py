@@ -14,30 +14,87 @@ import logging
 from typing import Any
 
 from models.endpoint import EndpointRepresentation, ParameterLocation
+from services.endpoint_sorter import EndpointSorter
 
 logger = logging.getLogger(__name__)
+
+_sorter = EndpointSorter()
 
 # ── JSON-Schema that the LLM must follow ──────────────────────────────────
 _OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
+    "required": ["positive_test", "negative_tests_array"],
+    "additionalProperties": False,
     "properties": {
-        "pre_request_script": {
-            "type": "string",
-            "description": (
-                "JavaScript executed BEFORE the request is sent. "
-                "Use it for dynamic variable setup, token generation, etc."
-            ),
+        "positive_test": {
+            "type": "object",
+            "required": ["payload", "pre_request_script", "post_request_script"],
+            "additionalProperties": False,
+            "description": "The happy-path (valid-input) test case.",
+            "properties": {
+                "payload": {
+                    "type": "object",
+                    "description": (
+                        "A concrete, valid JSON request body. "
+                        "Empty object {} for endpoints with no body (GET, DELETE, etc.)."
+                    ),
+                },
+                "pre_request_script": {
+                    "type": "string",
+                    "description": (
+                        "JavaScript executed BEFORE the request is sent. "
+                        "Use for dynamic variable setup, token generation, etc. "
+                        "Return empty string if nothing is needed."
+                    ),
+                },
+                "post_request_script": {
+                    "type": "string",
+                    "description": (
+                        "JavaScript executed AFTER the response is received. "
+                        "Must contain pm.test() assertions for the SUCCESS scenario "
+                        "(correct status code, response shape, stored env variables)."
+                    ),
+                },
+            },
         },
-        "post_request_script": {
-            "type": "string",
+        "negative_tests_array": {
+            "type": "array",
             "description": (
-                "JavaScript executed AFTER the response is received. "
-                "Must contain pm.test() assertions."
+                "An array of negative-test scenario objects. "
+                "Each object describes ONE bad-input case and its expected HTTP status."
             ),
+            "items": {
+                "type": "object",
+                "required": ["description", "technique", "payload", "expected_status"],
+                "additionalProperties": False,
+                "properties": {
+                    "description": {
+                        "type": "string",
+                        "description": "One sentence describing what makes this input invalid.",
+                    },
+                    "technique": {
+                        "type": "string",
+                        "enum": ["EP", "BVA"],
+                        "description": (
+                            "Testing technique used: "
+                            "'EP' = Equivalence Partitioning (invalid class), "
+                            "'BVA' = Boundary Value Analysis (just outside valid range)."
+                        ),
+                    },
+                    "payload": {
+                        "description": (
+                            "The bad-input request body dict, or null for "
+                            "endpoints with no body."
+                        ),
+                    },
+                    "expected_status": {
+                        "type": "integer",
+                        "description": "The HTTP status code the API should return for this bad input (e.g. 400, 401, 422).",
+                    },
+                },
+            },
         },
     },
-    "required": ["pre_request_script", "post_request_script"],
-    "additionalProperties": False,
 }
 
 
@@ -61,6 +118,9 @@ class PromptPreparation:
         The system instructions and endpoint context are concatenated
         with a clear separator so the LLM sees a single coherent prompt
         when used with a single-message API.
+
+        If the endpoint is detected as an auth/login endpoint the prompt
+        will include additional instructions to save the auth token.
         """
         system, user = self.prepare_messages(endpoint)
         return f"{system}\n\n---\n\n{user}"
@@ -71,10 +131,62 @@ class PromptPreparation:
         """
         Return ``(system_prompt, user_prompt)`` for chat-completions APIs
         that accept separate message roles.
+
+        Auth/login endpoints automatically receive additional instructions
+        to save the returned token into Postman environment variables.
         """
+        user_prompt = self._format_endpoint_context(endpoint)
+
+        if _sorter.is_auth_endpoint(endpoint):
+            user_prompt += self._auth_token_instructions()
+            logger.info(
+                "Injected auth-token-saving instructions for %s %s.",
+                endpoint.method.value.upper(),
+                endpoint.path,
+            )
+
         return (
             self._build_system_prompt(),
-            self._format_endpoint_context(endpoint),
+            user_prompt,
+        )
+
+    # ------------------------------------------------------------------
+    # Auth-specific prompt addendum
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _auth_token_instructions() -> str:
+        """
+        Return additional prompt text instructing the LLM to extract the
+        auth token from the response and persist it via
+        ``pm.environment.set`` so that downstream requests can reference
+        ``{{bearer_token}}`` automatically.
+        """
+        return (
+            "\n\n### ⚠️ Authentication Token Handling (MANDATORY)\n"
+            "This endpoint is an **authentication / login** endpoint.\n"
+            "In the **post_request_script** you MUST:\n\n"
+            "1. Parse the JSON response body.\n"
+            "2. Extract the access / bearer token from the response \n"
+            "   (commonly found at `access_token`, `token`, \n"
+            "    `data.access_token`, `data.token`, or similar).\n"
+            "3. Save it into the Postman environment so all subsequent\n"
+            "   requests can use it:\n\n"
+            "```js\n"
+            "const jsonData = pm.response.json();\n"
+            "// Adapt the property path to match the actual response schema above.\n"
+            "const token = jsonData.access_token || jsonData.token || "
+            "(jsonData.data && (jsonData.data.access_token || jsonData.data.token));\n"
+            "if (token) {\n"
+            '    pm.environment.set("bearer_token", token);\n'
+            "}\n"
+            "// If the response also contains a token_type or refresh_token,\n"
+            "// save them as well:\n"
+            "// pm.environment.set(\"token_type\", jsonData.token_type || \"Bearer\");\n"
+            "// pm.environment.set(\"refresh_token\", jsonData.refresh_token);\n"
+            "```\n\n"
+            "4. Combine this with the usual `pm.test()` status-code and\n"
+            "   schema assertions — do NOT omit the assertions.\n"
         )
 
     # ------------------------------------------------------------------
@@ -85,33 +197,60 @@ class PromptPreparation:
         """Static system/role instructions for the LLM."""
         schema_str = json.dumps(_OUTPUT_SCHEMA, indent=2)
         return (
-            "You are an expert API-testing engineer.\n"
-            "Your task is to write Postman test scripts for a given API endpoint.\n\n"
-            "## Rules\n"
-            "1. Write idiomatic JavaScript that runs inside the Postman Sandbox.\n"
-            "2. In the **pre_request_script**, set up any dynamic variables using\n"
-            "   `pm.environment.set(...)` or `pm.variables.set(...)`.  If the\n"
-            "   endpoint path contains path variables (e.g. `{user_id}`), assume\n"
-            "   they are already stored as Postman environment variables by a\n"
-            "   previous request's post_request_script.  Do NOT hardcode sample\n"
-            "   IDs — the path variables in the URL template will be resolved\n"
-            "   automatically from the environment.  If nothing needs to be set\n"
-            "   up, return an empty string.\n"
-            "3. In the **post_request_script**, write `pm.test(...)` assertions that:\n"
-            "   - Verify the HTTP status code.\n"
-            "   - Validate the response body schema/structure where applicable.\n"
-            "   - Check important header values when relevant.\n"
-            "   - Store response values (e.g. IDs) into environment variables\n"
-            "     using `pm.environment.set(\"variable_name\", value)` so that\n"
-            "     downstream requests can reference them as `{{variable_name}}`\n"
-            "     in the URL path.  The variable name MUST match the path\n"
-            "     parameter name used by downstream endpoints (e.g. store\n"
-            "     `user_id` if a later endpoint uses `/users/{user_id}`).\n"
-            "4. Do NOT use `require()`, `eval()`, or any Node.js-specific API.\n"
-            "5. Keep scripts concise and well-commented.\n\n"
-            "## Output format\n"
-            "Return **only** a single JSON object — no markdown fences, no\n"
-            "explanation outside the JSON.  The JSON must conform to this schema:\n\n"
+            "You are an expert API-testing engineer specialising in black-box "
+            "test-case design.\n"
+            "Your task is to produce a structured test plan for a given API "
+            "endpoint, covering both the happy path and a comprehensive set of "
+            "negative inputs.\n\n"
+
+            "## Output structure\n"
+            "Return exactly ONE JSON object with two top-level keys:\n\n"
+
+            "### 1. positive_test\n"
+            "The happy-path (all-valid-inputs) test case.  It must contain:\n"
+            "- `payload` — a concrete, valid JSON request body. Use `{}` for "
+            "  endpoints with no body (GET, DELETE, etc.).\n"
+            "- `pre_request_script` — JavaScript run BEFORE the request is sent.\n"
+            "  * Set up dynamic variables with `pm.environment.set(...)`.\n"
+            "  * Path variables (e.g. `{{user_id}}`) are already stored in the\n"
+            "    environment by a previous request — do NOT hardcode IDs.\n"
+            "  * Return empty string `\"\"` if nothing needs setting up.\n"
+            "- `post_request_script` — JavaScript run AFTER the response.\n"
+            "  * Must include `pm.test()` assertions for:\n"
+            "    – The expected success status code.\n"
+            "    – Response body shape / key fields.\n"
+            "    – Important headers (e.g. Content-Type) when relevant.\n"
+            "  * Use `pm.environment.set(\"variable_name\", value)` to persist\n"
+            "    IDs or tokens so downstream requests can use them as\n"
+            "    `{{variable_name}}` in their URL.  The variable name MUST match\n"
+            "    the path parameter used by dependent endpoints.\n"
+            "  * Do NOT use `require()`, `eval()`, or any Node.js API.\n\n"
+
+            "### 2. negative_tests_array\n"
+            "An array of negative-input scenarios.  Aim for 3–6 entries that "
+            "collectively apply both:\n"
+            "- **Equivalence Partitioning (EP)**: pick one representative value "
+            "  from each invalid equivalence class (e.g. wrong type, missing "
+            "  required field, forbidden value).\n"
+            "- **Boundary Value Analysis (BVA)**: pick values just outside valid "
+            "  boundaries (e.g. string one character too long, integer one below "
+            "  minimum, empty string where non-empty is required).\n\n"
+            "Each entry MUST have:\n"
+            "- `description` — one sentence explaining what makes this input invalid.\n"
+            "- `technique` — `\"EP\"` or `\"BVA\"`.\n"
+            "- `payload` — the bad-input request body dict, or `null` for no-body "
+            "  endpoints.\n"
+            "- `expected_status` — the HTTP status the API should return "
+            "  (typically 400, 401, 403, 404, 422, or 429).\n\n"
+
+            "## Hard rules\n"
+            "1. Return **only** the JSON — no markdown fences, no prose outside "
+            "the object.\n"
+            "2. Every string field in `pre_request_script` / `post_request_script` "
+            "must be valid JavaScript for the Postman Sandbox.\n"
+            "3. Do NOT use `require()`, `eval()`, `fetch()`, or `XMLHttpRequest`.\n\n"
+
+            "## Required JSON schema\n"
             f"```json\n{schema_str}\n```"
         )
 

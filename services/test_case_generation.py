@@ -238,10 +238,11 @@ class TestCaseGeneration:
                 f"Expected a JSON object from LLM, got {type(data).__name__}."
             )
 
-        # Validate through Pydantic
+        # Validate through Pydantic — catches missing keys and wrong types
         try:
             return LLMTestOutput(**data)
         except Exception as exc:
             raise ValueError(
                 f"LLM JSON does not conform to LLMTestOutput schema: {exc}"
             ) from exc
+

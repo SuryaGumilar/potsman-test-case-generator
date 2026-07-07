@@ -2,8 +2,10 @@
 Module 3 — EndpointSorter
 
 Sorts parsed endpoints so that dependent operations are processed in a
-logical order.  Two-level sort:
+logical order.  Three-level sort:
 
+0. **Auth-first** — authentication / login endpoints are always placed at
+   the very top so that tokens are available for all subsequent requests.
 1. **Primary** — group by the first tag (or path prefix if untagged).
 2. **Secondary** — within each group, order by CRUD convention:
    POST → GET (list) → GET (detail) → PUT → PATCH → DELETE → HEAD/OPTIONS/TRACE.
@@ -33,6 +35,16 @@ _METHOD_PRIORITY: dict[HttpMethod, int] = {
 # Matches a path-template variable segment like ``{user_id}``
 _PATH_VAR_RE = re.compile(r"\{[^}]+\}")
 
+# Keywords (lowercase) that signal an endpoint is authentication-related.
+# Matched against the path, operationId, tags, and summary.
+_AUTH_KEYWORDS: set[str] = {
+    "login", "signin", "sign-in", "sign_in",
+    "token", "tokens",
+    "authenticate", "authentication", "auth",
+    "oauth", "authorize", "authorise",
+    "session", "sessions",
+}
+
 
 class EndpointSorter:
     """
@@ -48,7 +60,8 @@ class EndpointSorter:
         self, endpoints: list[EndpointRepresentation]
     ) -> list[EndpointRepresentation]:
         """
-        Return a new list of endpoints sorted by tag then CRUD order.
+        Return a new list of endpoints sorted with auth/login endpoints
+        first, then by tag and CRUD order.
 
         Parameters
         ----------
@@ -61,6 +74,13 @@ class EndpointSorter:
             Endpoints reordered for logical test execution.
         """
         sorted_eps = sorted(endpoints, key=self._sort_key)
+
+        auth_count = sum(1 for ep in sorted_eps if self._is_auth_endpoint(ep))
+        if auth_count:
+            logger.info(
+                "Prioritised %d auth endpoint(s) to run first.", auth_count
+            )
+
         logger.info(
             "Sorted %d endpoints into logical execution order.", len(sorted_eps)
         )
@@ -72,12 +92,14 @@ class EndpointSorter:
 
     def _sort_key(
         self, endpoint: EndpointRepresentation
-    ) -> tuple[str, int, int, str]:
+    ) -> tuple[int, str, int, int, str]:
         """
         Build a composite sort key:
 
-        ``(group, method_priority, detail_flag, path)``
+        ``(auth_flag, group, method_priority, detail_flag, path)``
 
+        - **auth_flag**: 0 for auth/login endpoints, 1 for everything
+          else — ensures authentication runs first.
         - **group**: first tag or the base resource path.
         - **method_priority**: CRUD order from ``_METHOD_PRIORITY``.
         - **detail_flag**: 0 for collection paths (``/pets``),
@@ -85,10 +107,11 @@ class EndpointSorter:
           come before detail-endpoints within the same method.
         - **path**: alphabetical tiebreaker.
         """
+        is_auth = 0 if self._is_auth_endpoint(endpoint) else 1
         group = self._group_key(endpoint)
         priority = _METHOD_PRIORITY.get(endpoint.method, 99)
         detail = self._detail_flag(endpoint)
-        return (group, priority, detail, endpoint.path)
+        return (is_auth, group, priority, detail, endpoint.path)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -123,6 +146,42 @@ class EndpointSorter:
         """
         last_segment = endpoint.path.rstrip("/").rsplit("/", 1)[-1]
         return 1 if _PATH_VAR_RE.fullmatch(last_segment) else 0
+
+    # ------------------------------------------------------------------
+    # Auth-endpoint detection
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_auth_endpoint(endpoint: EndpointRepresentation) -> bool:
+        """
+        Heuristically determine whether *endpoint* is an authentication /
+        login endpoint by checking its path segments, ``operationId``,
+        tags, and summary for known auth-related keywords.
+        """
+        # Collect searchable text fragments (all lowercased)
+        fragments: list[str] = []
+
+        # Path segments (split on / and - and _)
+        for segment in endpoint.path.lower().strip("/").split("/"):
+            fragments.extend(re.split(r"[-_]", segment))
+
+        if endpoint.operation_id:
+            # camelCase / snake_case split
+            fragments.extend(
+                re.split(r"[-_]", re.sub(r"(?<=[a-z])(?=[A-Z])", "_", endpoint.operation_id).lower())
+            )
+
+        for tag in endpoint.tags:
+            fragments.extend(re.split(r"[-_ ]", tag.lower()))
+
+        if endpoint.summary:
+            fragments.extend(endpoint.summary.lower().split())
+
+        return bool(_AUTH_KEYWORDS & set(fragments))
+
+    def is_auth_endpoint(self, endpoint: EndpointRepresentation) -> bool:
+        """Public accessor for auth-endpoint detection (used by other services)."""
+        return self._is_auth_endpoint(endpoint)
 
     # ------------------------------------------------------------------
     # Optional: explicit grouping (useful for debugging / display)

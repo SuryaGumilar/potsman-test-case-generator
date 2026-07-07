@@ -4,11 +4,13 @@ Module 7 — AIOutputValidator
 Validates and sanitises the structured output returned by the LLM
 before it is injected into the Postman collection.
 
-Validation layers:
-1. **Schema conformance** — both fields present and are strings.
+Validation layers (updated for v2 schema):
+1. **Schema conformance** — positive_test fields present and correct types;
+   negative_tests_array is a non-empty list of valid dicts.
 2. **Script safety** — no ``require()``, ``eval()``, ``child_process``, etc.
 3. **Lightweight syntax** — balanced braces/brackets, no obvious truncation.
-4. **Quality heuristic** — post-request script should contain ``pm.test``.
+4. **Quality heuristic** — positive post_request_script has ``pm.test``;
+   each negative entry has a recognised technique tag (EP | BVA).
 """
 
 from __future__ import annotations
@@ -16,8 +18,9 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
-from models.llm import LLMTestOutput
+from models.llm import LLMTestOutput, PositiveTest
 
 logger = logging.getLogger(__name__)
 
@@ -48,11 +51,13 @@ _BLOCKED_CI: list[re.Pattern[str]] = [
 # Case-SENSITIVE patterns — capital-F "Function()" constructor must NOT
 # match the lowercase "function" keyword used in normal JS callbacks.
 _BLOCKED_CS: list[re.Pattern[str]] = [
-    re.compile(r"""\bnew\s+Function\s*\("""),     # new Function(...)
-    re.compile(r"""(?<!\bfunction\s)Function\s*\("""),  # standalone Function(...)
+    re.compile(r"""\bnew\s+Function\s*\("""),
+    re.compile(r"""(?<!\bfunction\s)Function\s*\("""),
 ]
 
 _BLOCKED_PATTERNS: list[re.Pattern[str]] = _BLOCKED_CI + _BLOCKED_CS
+
+_VALID_TECHNIQUES = {"EP", "BVA"}
 
 
 @dataclass
@@ -90,18 +95,19 @@ class AIOutputValidator:
         """
         result = ValidationResult()
 
-        # 1. Schema conformance (types guaranteed by Pydantic, but double-check)
+        # 1. Schema conformance
         self._check_schema(output, result)
 
-        # 2. Safety scan
-        self._check_script_safety(output.pre_request_script, "pre_request_script", result)
-        self._check_script_safety(output.post_request_script, "post_request_script", result)
+        # 2. Safety scan on the JS scripts inside positive_test
+        pt = output.positive_test
+        self._check_script_safety(pt.pre_request_script, "positive_test.pre_request_script", result)
+        self._check_script_safety(pt.post_request_script, "positive_test.post_request_script", result)
 
         # 3. Syntax plausibility
-        self._check_syntax(output.pre_request_script, "pre_request_script", result)
-        self._check_syntax(output.post_request_script, "post_request_script", result)
+        self._check_syntax(pt.pre_request_script, "positive_test.pre_request_script", result)
+        self._check_syntax(pt.post_request_script, "positive_test.post_request_script", result)
 
-        # 4. Quality heuristic
+        # 4. Quality heuristics
         self._check_quality(output, result)
 
         # Log warnings
@@ -123,16 +129,46 @@ class AIOutputValidator:
 
     @staticmethod
     def _check_schema(output: LLMTestOutput, result: ValidationResult) -> None:
-        if not isinstance(output.pre_request_script, str):
+        """Verify the positive_test fields and negative_tests_array structure."""
+        pt = output.positive_test
+
+        if not isinstance(pt.pre_request_script, str):
             result.errors.append(
-                f"'pre_request_script' must be a string, "
-                f"got {type(output.pre_request_script).__name__}."
+                f"'positive_test.pre_request_script' must be a string, "
+                f"got {type(pt.pre_request_script).__name__}."
             )
-        if not isinstance(output.post_request_script, str):
+        if not isinstance(pt.post_request_script, str):
             result.errors.append(
-                f"'post_request_script' must be a string, "
-                f"got {type(output.post_request_script).__name__}."
+                f"'positive_test.post_request_script' must be a string, "
+                f"got {type(pt.post_request_script).__name__}."
             )
+        if not isinstance(pt.payload, dict):
+            result.errors.append(
+                f"'positive_test.payload' must be a dict, "
+                f"got {type(pt.payload).__name__}."
+            )
+
+        if not isinstance(output.negative_tests_array, list):
+            result.errors.append(
+                f"'negative_tests_array' must be a list, "
+                f"got {type(output.negative_tests_array).__name__}."
+            )
+            return  # Can't iterate further
+
+        for i, entry in enumerate(output.negative_tests_array):
+            if not isinstance(entry, dict):
+                result.errors.append(
+                    f"negative_tests_array[{i}] must be a dict, "
+                    f"got {type(entry).__name__}."
+                )
+                continue
+
+            for required_key in ("description", "technique", "payload", "expected_status"):
+                if required_key not in entry:
+                    result.errors.append(
+                        f"negative_tests_array[{i}] missing required key "
+                        f"'{required_key}'."
+                    )
 
     # ------------------------------------------------------------------
     # 2. Safety
@@ -167,9 +203,6 @@ class AIOutputValidator:
         - Unbalanced braces ``{ }``
         - Unbalanced brackets ``[ ]``
         - Unbalanced parentheses ``( )``
-
-        This does NOT attempt full JS parsing — it catches the most common
-        LLM truncation artefacts.
         """
         if not script:
             return
@@ -192,7 +225,7 @@ class AIOutputValidator:
                 )
 
     # ------------------------------------------------------------------
-    # 4. Quality heuristic
+    # 4. Quality heuristics
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -200,13 +233,30 @@ class AIOutputValidator:
         output: LLMTestOutput, result: ValidationResult
     ) -> None:
         """
-        Soft check: the post-request script should almost always contain
-        at least one ``pm.test(`` call.  Missing it suggests the LLM
-        hallucinated or misunderstood the task.
+        Soft checks:
+        - positive post_request_script should have at least one pm.test() call.
+        - Each negative entry's technique should be "EP" or "BVA".
+        - Warn if negative_tests_array is empty (no coverage).
         """
-        post = output.post_request_script.strip()
+        post = output.positive_test.post_request_script.strip()
         if post and "pm.test(" not in post:
             result.warnings.append(
-                "post_request_script does not contain any 'pm.test()' calls. "
-                "The LLM may have misunderstood the task."
+                "positive_test.post_request_script does not contain any "
+                "'pm.test()' calls. The LLM may have misunderstood the task."
             )
+
+        if not output.negative_tests_array:
+            result.warnings.append(
+                "negative_tests_array is empty. "
+                "No negative / boundary-value test coverage was generated."
+            )
+
+        for i, entry in enumerate(output.negative_tests_array):
+            if not isinstance(entry, dict):
+                continue
+            technique = entry.get("technique", "")
+            if technique not in _VALID_TECHNIQUES:
+                result.warnings.append(
+                    f"negative_tests_array[{i}].technique is '{technique}', "
+                    f"expected one of {sorted(_VALID_TECHNIQUES)}."
+                )

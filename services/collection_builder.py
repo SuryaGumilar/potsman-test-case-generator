@@ -10,6 +10,7 @@ https://schema.getpostman.com/json/collection/v2.1.0/collection.json
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid
@@ -87,12 +88,13 @@ class CollectionBuilder:
         ungrouped: list[dict[str, Any]] = []
 
         for tc in test_cases:
-            item = self._build_item(tc, base_url)
+            # _build_items returns [positive_item, *negative_items]
+            items = self._build_items(tc, base_url)
             folder_name = self._folder_name(tc)
             if folder_name:
-                folders.setdefault(folder_name, []).append(item)
+                folders.setdefault(folder_name, []).extend(items)
             else:
-                ungrouped.append(item)
+                ungrouped.extend(items)
 
         # Assemble top-level item list (folders first, then ungrouped)
         top_items: list[dict[str, Any]] = []
@@ -108,10 +110,13 @@ class CollectionBuilder:
             "item": top_items,
         }
 
+        total_items = sum(
+            len(f["item"]) for f in top_items if "item" in f
+        ) + len(ungrouped)
         logger.info(
-            "Built Postman Collection '%s' with %d items in %d folders.",
+            "Built Postman Collection '%s' with %d total items in %d folders.",
             collection_name,
-            len(test_cases),
+            total_items,
             len(folders),
         )
         return collection
@@ -135,53 +140,243 @@ class CollectionBuilder:
     # Item assembly
     # ------------------------------------------------------------------
 
-    def _build_item(
+    def _build_items(
         self, test_case: GeneratedTestCase, base_url: str
-    ) -> dict[str, Any]:
-        """Convert a single ``GeneratedTestCase`` into a Postman ``item``."""
+    ) -> list[dict[str, Any]]:
+        """
+        Convert one ``GeneratedTestCase`` into exactly **two** Postman items:
+
+        1. ``[Endpoint Name] - Positive``
+           The happy-path request with the LLM-generated pre/post scripts
+           and the valid payload pre-populated in the body.
+
+        2. ``[Endpoint Name] - Negative Looping``
+           A single request that iterates through the entire
+           ``negative_tests_array`` via ``postman.setNextRequest`` so that
+           the Collection Runner runs every bad-input scenario without
+           requiring a separate Postman item per case.
+        """
         method = _METHOD_MAP.get(
             test_case.endpoint_method.lower(), test_case.endpoint_method.upper()
         )
         path = test_case.endpoint_path
+        pt = test_case.test_output.positive_test
+        neg_array = test_case.test_output.negative_tests_array
 
+        # Human-readable base name used in both item names
+        endpoint_label = f"{method} {path}"
+
+        # ── 1. Positive item ───────────────────────────────────────────
+        positive_item = self._build_positive_item(
+            method=method,
+            path=path,
+            base_url=base_url,
+            label=endpoint_label,
+            pt=pt,
+        )
+
+        # ── 2. Negative Looping item ───────────────────────────────────
+        negative_item = self._build_negative_looping_item(
+            method=method,
+            path=path,
+            base_url=base_url,
+            label=endpoint_label,
+            neg_array=neg_array,
+        )
+
+        return [positive_item, negative_item]
+
+    # Keep the old name as a thin wrapper for backward-compat
+    def _build_item(
+        self, test_case: GeneratedTestCase, base_url: str
+    ) -> dict[str, Any]:
+        """Return only the positive item (used by legacy callers)."""
+        return self._build_items(test_case, base_url)[0]
+
+    def _build_positive_item(
+        self,
+        method: str,
+        path: str,
+        base_url: str,
+        label: str,
+        pt: Any,
+    ) -> dict[str, Any]:
+        """Build the happy-path Postman item."""
+        request = self._build_request(
+            method, path, base_url, body_override=pt.payload
+        )
         item: dict[str, Any] = {
-            "name": f"{method} {path}",
-            "request": self._build_request(method, path, base_url),
+            "name": f"{label} - Positive",
+            "request": request,
             "response": [],
         }
-
-        # Attach event scripts
         events: list[dict[str, Any]] = []
-        if test_case.test_output.pre_request_script:
-            events.append(
-                self._build_event(
-                    "prerequest", test_case.test_output.pre_request_script
-                )
-            )
-        if test_case.test_output.post_request_script:
-            events.append(
-                self._build_event(
-                    "test", test_case.test_output.post_request_script
-                )
-            )
+        if pt.pre_request_script:
+            events.append(self._build_event("prerequest", pt.pre_request_script))
+        if pt.post_request_script:
+            events.append(self._build_event("test", pt.post_request_script))
         if events:
             item["event"] = events
-
         return item
+
+    def _build_negative_looping_item(
+        self,
+        method: str,
+        path: str,
+        base_url: str,
+        label: str,
+        neg_array: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """
+        Build the single looping Postman item that cycles through every
+        entry in *neg_array* using ``postman.setNextRequest``.
+
+        Body
+        ----
+        Uses the Postman variable ``{{current_negative_payload}}`` so
+        that the pre-request script can swap in a different JSON payload
+        on every iteration without touching the request definition.
+
+        Loop variable key
+        -----------------
+        A per-endpoint scoped key (``_neg_queue_<METHOD>_<slug>``) is
+        used so that multiple endpoints running in the same Collection
+        Runner session do not clobber each other's queues.
+        """
+        # Derive a safe JS identifier for the queue variable
+        slug = re.sub(r"[^a-zA-Z0-9]", "_", path.strip("/"))
+        queue_key = f"_neg_queue_{method}_{slug}"
+        item_name = f"{label} - Negative Looping"
+
+        # Serialise the full array as a JSON literal for embedding
+        neg_array_json = json.dumps(neg_array, indent=None, ensure_ascii=False)
+
+        # ── Pre-request script ────────────────────────────────────────
+        #
+        # On the FIRST run the queue variable does not exist, so we
+        # initialise it from the embedded literal.  On subsequent runs
+        # (looped back by setNextRequest) the variable already holds the
+        # remaining items.
+        pre_script = f"""\
+        // Negative Looping — pre-request script
+        // Generated by postman-test-generator
+        var QUEUE_KEY = "{queue_key}";
+
+        // Initialise the queue on the first execution
+        var queueRaw = pm.variables.get(QUEUE_KEY);
+        var queue;
+        if (!queueRaw) {{
+            // Embed the full negative_tests_array produced by the AI
+            var negativeTestsArray = {neg_array_json};
+            queue = negativeTestsArray;
+        }} else {{
+            queue = JSON.parse(queueRaw);
+        }}
+
+        // Pop the next scenario
+        var scenario = queue.shift();
+
+        // Expose the payload so the request body template can resolve it
+        pm.variables.set("current_negative_payload",
+            scenario && scenario.payload !== null && scenario.payload !== undefined
+                ? JSON.stringify(scenario.payload)
+                : "{{}}");
+
+        // Store the expected status for the test script to read
+        pm.variables.set("_neg_expected_status",
+            scenario ? String(scenario.expected_status || 400) : "400");
+
+        // Store the scenario description for logging
+        pm.variables.set("_neg_description",
+            scenario ? (scenario.description || "") : "");
+
+        // Save the remaining queue
+        pm.variables.set(QUEUE_KEY, JSON.stringify(queue));"""
+
+        # ── Post-request (test) script ────────────────────────────────
+        #
+        # 1. Assert the response is an error (>= 400).
+        # 2. If items remain in the queue, loop back to this request.
+        # 3. Once empty, clean up all temporary variables.
+        post_script = f"""\
+        // Negative Looping — post-request (test) script
+        var QUEUE_KEY = "{queue_key}";
+        var expectedStatus = parseInt(pm.variables.get("_neg_expected_status") || "400", 10);
+        var description = pm.variables.get("_neg_description") || "Negative scenario";
+
+        // Assert: response must indicate an error
+        pm.test(description + " — status is " + expectedStatus, function () {{
+            pm.response.to.have.status(expectedStatus);
+        }});
+
+        pm.test("Response is an error (>= 400)", function () {{
+            pm.expect(pm.response.code).to.be.at.least(400);
+        }});
+
+        // Check remaining queue
+        var remainingRaw = pm.variables.get(QUEUE_KEY);
+        var remaining = remainingRaw ? JSON.parse(remainingRaw) : [];
+
+        if (remaining.length > 0) {{
+            // More scenarios to run — loop back to this request
+            pm.execution.setNextRequest(pm.info.requestName);
+        }} else {{
+            // All scenarios exhausted — clean up temporary variables
+            pm.variables.unset(QUEUE_KEY);
+            pm.variables.unset("current_negative_payload");
+            pm.variables.unset("_neg_expected_status");
+            pm.variables.unset("_neg_description");
+            // Continue to the next request in the collection
+            pm.execution.setNextRequest(null);
+        }}"""
+
+        # ── Request: body uses the {{current_negative_payload}} variable
+        request = self._build_request(
+            method, path, base_url, body_override=None
+        )
+        # Override the raw body with the Postman variable template
+        if method in ("POST", "PUT", "PATCH") or neg_array:
+            request["header"] = [h for h in request.get("header", [])
+                                  if h["key"] != "Content-Type"]
+            request["header"].append({
+                "key": "Content-Type",
+                "value": "application/json",
+            })
+            request["body"] = {
+                "mode": "raw",
+                "raw": "{{current_negative_payload}}",
+                "options": {"raw": {"language": "json"}},
+            }
+
+        return {
+            "name": item_name,
+            "request": request,
+            "response": [],
+            "event": [
+                self._build_event("prerequest", pre_script),
+                self._build_event("test", post_script),
+            ],
+        }
 
     # ------------------------------------------------------------------
     # Request object
     # ------------------------------------------------------------------
 
     def _build_request(
-        self, method: str, path: str, base_url: str
+        self,
+        method: str,
+        path: str,
+        base_url: str,
+        body_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
-        Build a Postman ``request`` object with method, URL, and headers.
+        Build a Postman ``request`` object with method, URL, headers, and body.
 
-        Path-template variables (``{varName}`` or ``:varName``) are
-        translated to Postman's ``{{varName}}`` double-curly-bracket
-        syntax so that Postman can properly resolve them.
+        Parameters
+        ----------
+        body_override : dict | None
+            When provided, serialise this dict as the raw body instead of
+            the empty placeholder.  Pass ``None`` for no-body endpoints.
         """
         # Break path into segments, converting {var} or :var → {{var}}
         raw_segments = [s for s in path.strip("/").split("/") if s]
@@ -191,7 +386,6 @@ class CollectionBuilder:
         for seg in raw_segments:
             match = _PATH_VAR_RE.fullmatch(seg)
             if match:
-                # Segment is {varName}
                 var_name = match.group(1)
                 url_segments.append(f"{{{{{var_name}}}}}")
                 path_variables.append({
@@ -200,7 +394,6 @@ class CollectionBuilder:
                     "description": f"Path variable '{var_name}'",
                 })
             elif seg.startswith(":"):
-                # Segment is :varName
                 var_name = seg[1:]
                 url_segments.append(f"{{{{{var_name}}}}}")
                 path_variables.append({
@@ -211,7 +404,6 @@ class CollectionBuilder:
             else:
                 url_segments.append(seg)
 
-        # Build the raw URL with {{var}} syntax for path variables
         postman_path = _PATH_VAR_RE.sub(r"{{\1}}", path)
         postman_path = re.sub(r":(\w+)", r"{{\1}}", postman_path)
 
@@ -229,20 +421,21 @@ class CollectionBuilder:
             "url": url_obj,
         }
 
-        # Add JSON content-type for methods that typically carry a body
-        if method in ("POST", "PUT", "PATCH"):
+        # Add body for methods that carry one
+        if method in ("POST", "PUT", "PATCH") or body_override:
             request["header"].append({
                 "key": "Content-Type",
                 "value": "application/json",
             })
+            raw_body = (
+                json.dumps(body_override, indent=2, ensure_ascii=False)
+                if body_override
+                else ""
+            )
             request["body"] = {
                 "mode": "raw",
-                "raw": "",
-                "options": {
-                    "raw": {
-                        "language": "json",
-                    },
-                },
+                "raw": raw_body,
+                "options": {"raw": {"language": "json"}},
             }
 
         return request

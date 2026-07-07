@@ -10,7 +10,7 @@ from .endpoint import (
     SchemaObject,
     EndpointRepresentation,
 )
-from .llm import LLMTestOutput, GeneratedTestCase
+from .llm import PositiveTest, LLMTestOutput, GeneratedTestCase
 
 __all__ = [
     "OpenAPIUploadResponse",
@@ -19,6 +19,7 @@ __all__ = [
     "EndpointParameter",
     "SchemaObject",
     "EndpointRepresentation",
+    "PositiveTest",
     "LLMTestOutput",
     "GeneratedTestCase",
 ]
