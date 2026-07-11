@@ -163,7 +163,7 @@ class AIOutputValidator:
                 )
                 continue
 
-            for required_key in ("description", "technique", "payload", "expected_status"):
+            for required_key in ("technique", "payload", "expected_status"):
                 if required_key not in entry:
                     result.errors.append(
                         f"negative_tests_array[{i}] missing required key "

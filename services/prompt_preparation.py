@@ -13,12 +13,49 @@ import json
 import logging
 from typing import Any
 
+from models.auth import ResolvedAuthScheme
 from models.endpoint import EndpointRepresentation, ParameterLocation
 from services.endpoint_sorter import EndpointSorter
 
 logger = logging.getLogger(__name__)
 
 _sorter = EndpointSorter()
+
+# Maximum nesting depth to include when serialising schemas into the prompt.
+# Objects/arrays beyond this depth are replaced with a placeholder so that
+# the total prompt size stays within the gateway's payload limit.
+MAX_SCHEMA_DEPTH: int = 3
+
+
+def _truncate_schema(obj: Any, depth: int = 0) -> Any:
+    """
+    Recursively limit the depth of a JSON-serialisable structure.
+
+    - Dicts beyond *MAX_SCHEMA_DEPTH* are replaced with ``"{ ... truncated ... }"``.
+    - Lists are capped to their first element so the LLM still sees the item shape.
+
+    Parameters
+    ----------
+    obj:
+        Any JSON-serialisable value.
+    depth:
+        Current recursion depth (callers should leave this at the default 0).
+    """
+    if depth >= MAX_SCHEMA_DEPTH:
+        if isinstance(obj, dict):
+            return "{ ... truncated ... }"
+        if isinstance(obj, list):
+            return ["[ ... truncated ... ]"]
+        return obj
+
+    if isinstance(obj, dict):
+        return {k: _truncate_schema(v, depth + 1) for k, v in obj.items()}
+    if isinstance(obj, list):
+        if not obj:
+            return []
+        # Keep only the first item so the LLM still sees the element shape.
+        return [_truncate_schema(obj[0], depth + 1)]
+    return obj
 
 # ── JSON-Schema that the LLM must follow ──────────────────────────────────
 _OUTPUT_SCHEMA: dict[str, Any] = {
@@ -65,13 +102,9 @@ _OUTPUT_SCHEMA: dict[str, Any] = {
             ),
             "items": {
                 "type": "object",
-                "required": ["description", "technique", "payload", "expected_status"],
+                "required": ["technique", "payload", "expected_status"],
                 "additionalProperties": False,
                 "properties": {
-                    "description": {
-                        "type": "string",
-                        "description": "One sentence describing what makes this input invalid.",
-                    },
                     "technique": {
                         "type": "string",
                         "enum": ["EP", "BVA"],
@@ -84,7 +117,26 @@ _OUTPUT_SCHEMA: dict[str, Any] = {
                     "payload": {
                         "description": (
                             "The bad-input request body dict, or null for "
-                            "endpoints with no body."
+                            "endpoints with no body or when only parameters are mutated."
+                        ),
+                    },
+                    "path_params": {
+                        "type": ["object", "null"],
+                        "description": (
+                            "Invalid path parameter overrides. "
+                            "Keys MUST be parameter names whose 'In' column is 'path' "
+                            "(i.e. they appear as {name} in the URL template). "
+                            "Example: {\"user_id\": \"abc\", \"order_id\": -1}. "
+                            "Omit or set to null when the scenario does not mutate path parameters."
+                        ),
+                    },
+                    "query_params": {
+                        "type": ["object", "null"],
+                        "description": (
+                            "Invalid query parameter overrides. "
+                            "Keys MUST be parameter names whose 'In' column is 'query'. "
+                            "Example: {\"page\": -1, \"limit\": \"abc\"}. "
+                            "Omit or set to null when the scenario does not mutate query parameters."
                         ),
                     },
                     "expected_status": {
@@ -138,7 +190,7 @@ class PromptPreparation:
         user_prompt = self._format_endpoint_context(endpoint)
 
         if _sorter.is_auth_endpoint(endpoint):
-            user_prompt += self._auth_token_instructions()
+            user_prompt += self._auth_token_instructions(endpoint.auth_schemes)
             logger.info(
                 "Injected auth-token-saving instructions for %s %s.",
                 endpoint.method.value.upper(),
@@ -155,15 +207,44 @@ class PromptPreparation:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _auth_token_instructions() -> str:
+    def _auth_token_instructions(
+        auth_schemes: list[ResolvedAuthScheme] | None = None,
+    ) -> str:
         """
         Return additional prompt text instructing the LLM to extract the
-        auth token from the response and persist it via
+        auth token(s) from the response and persist them via
         ``pm.environment.set`` so that downstream requests can reference
-        ``{{bearer_token}}`` automatically.
+        the Postman variables automatically.
+
+        The instructions are generated dynamically based on the schemes
+        that downstream endpoints actually use, so variable names always
+        match exactly.
         """
+        # Build per-scheme saving snippets
+        saving_snippets: list[str] = []
+
+        # Determine which env-var names are needed for downstream auth
+        if auth_schemes:
+            for scheme in auth_schemes:
+                # Only bearer, oauth2, oidc are typically returned by a login
+                # endpoint; others (apiKey, basic) are pre-shared credentials.
+                if scheme.auth_type in ("bearer", "oauth2", "openidconnect"):
+                    var = scheme.env_var_name
+                    saving_snippets.append(
+                        f'if (token) {{ pm.environment.set("{var}", token); }}'
+                    )
+        else:
+            # Fallback: no downstream scheme info — save to canonical names
+            saving_snippets = [
+                'if (token) { pm.environment.set("bearer_token", token); }',
+            ]
+
+        token_saving = "\n".join(saving_snippets) if saving_snippets else (
+            'if (token) { pm.environment.set("bearer_token", token); }'
+        )
+
         return (
-            "\n\n### ⚠️ Authentication Token Handling (MANDATORY)\n"
+            "\n\n### Authentication Token Handling (MANDATORY)\n"
             "This endpoint is an **authentication / login** endpoint.\n"
             "In the **post_request_script** you MUST:\n\n"
             "1. Parse the JSON response body.\n"
@@ -177,13 +258,7 @@ class PromptPreparation:
             "// Adapt the property path to match the actual response schema above.\n"
             "const token = jsonData.access_token || jsonData.token || "
             "(jsonData.data && (jsonData.data.access_token || jsonData.data.token));\n"
-            "if (token) {\n"
-            '    pm.environment.set("bearer_token", token);\n'
-            "}\n"
-            "// If the response also contains a token_type or refresh_token,\n"
-            "// save them as well:\n"
-            "// pm.environment.set(\"token_type\", jsonData.token_type || \"Bearer\");\n"
-            "// pm.environment.set(\"refresh_token\", jsonData.refresh_token);\n"
+            f"{token_saving}\n"
             "```\n\n"
             "4. Combine this with the usual `pm.test()` status-code and\n"
             "   schema assertions — do NOT omit the assertions.\n"
@@ -214,16 +289,21 @@ class PromptPreparation:
             "  * Set up dynamic variables with `pm.environment.set(...)`.\n"
             "  * Path variables (e.g. `{{user_id}}`) are already stored in the\n"
             "    environment by a previous request — do NOT hardcode IDs.\n"
+            "  * The `Authorization` header is already set structurally for\n"
+            "    endpoints that require auth — do NOT add it in the script.\n"
             "  * Return empty string `\"\"` if nothing needs setting up.\n"
             "- `post_request_script` — JavaScript run AFTER the response.\n"
             "  * Must include `pm.test()` assertions for:\n"
             "    – The expected success status code.\n"
             "    – Response body shape / key fields.\n"
-            "    – Important headers (e.g. Content-Type) when relevant.\n"
-            "  * Use `pm.environment.set(\"variable_name\", value)` to persist\n"
-            "    IDs or tokens so downstream requests can use them as\n"
-            "    `{{variable_name}}` in their URL.  The variable name MUST match\n"
-            "    the path parameter used by dependent endpoints.\n"
+            "    – When relevant, check header Content-Type includes 'application/json' as a string, not regex.\n"
+            "  * **Variable naming — CRITICAL**: when persisting values for\n"
+            "    downstream requests use `pm.environment.set(\"key\", value)` where\n"
+            "    the key name MUST match exactly:\n"
+            "    – Auth/bearer tokens: always use the key `\"bearer_token\"`.\n"
+            "    – Path-variable IDs: use the exact path parameter name from\n"
+            "      the dependent endpoint (e.g. store `user_id` if a later\n"
+            "      endpoint uses `/users/{user_id}`).\n"
             "  * Do NOT use `require()`, `eval()`, or any Node.js API.\n\n"
 
             "### 2. negative_tests_array\n"
@@ -235,13 +315,33 @@ class PromptPreparation:
             "- **Boundary Value Analysis (BVA)**: pick values just outside valid "
             "  boundaries (e.g. string one character too long, integer one below "
             "  minimum, empty string where non-empty is required).\n\n"
+            "#### Targeting parameters vs. request body\n"
+            "Negative tests must target the right location depending on the endpoint.\n"
+            "Use the **'In'** column in the Parameters table to decide which field to populate:\n\n"
+            "- **`path_params`** — for parameters whose 'In' = `path` "
+            "  (they appear as `{name}` in the URL template, e.g. `/users/{user_id}`). "
+            "  Use invalid values such as a non-numeric ID or a negative integer.\n"
+            "- **`query_params`** — for parameters whose 'In' = `query` "
+            "  (appended after `?` in the URL, e.g. `?page=1`). "
+            "  Use invalid values such as negative numbers, empty strings, or wrong types.\n"
+            "- **`payload`** — for the JSON request body (POST, PUT, PATCH). "
+            "  Mutate with wrong types, missing required fields, or out-of-range values.\n\n"
+            "Rules per endpoint type:\n"
+            "- **Body-only endpoints** (POST, PUT, PATCH with no notable params): "
+            "  mutate `payload`; set `path_params` and `query_params` to `null`.\n"
+            "- **Param-only endpoints** (GET, DELETE, etc.): `payload` MUST be `null`. "
+            "  Populate `path_params` and/or `query_params` as appropriate.\n"
+            "- **Mixed endpoints** (body + notable params): mix scenarios — some mutating "
+            "  the body, some mutating params, and optionally some mutating both.\n\n"
             "Each entry MUST have:\n"
-            "- `description` — one sentence explaining what makes this input invalid.\n"
             "- `technique` — `\"EP\"` or `\"BVA\"`.\n"
-            "- `payload` — the bad-input request body dict, or `null` for no-body "
-            "  endpoints.\n"
+            "- `payload` — the bad-input request body dict, or `null`.\n"
+            "- `path_params` — dict of path parameter name → invalid value, or `null`.\n"
+            "- `query_params` — dict of query parameter name → invalid value, or `null`.\n"
             "- `expected_status` — the HTTP status the API should return "
             "  (typically 400, 401, 403, 404, 422, or 429).\n\n"
+            "> **CRITICAL**: Never put path-parameter names in `query_params` or vice versa. "
+            "  Always check the 'In' column in the Parameters table.\n\n"
 
             "## Hard rules\n"
             "1. Return **only** the JSON — no markdown fences, no prose outside "
@@ -259,7 +359,7 @@ class PromptPreparation:
     # ------------------------------------------------------------------
 
     def _format_endpoint_context(
-        self, endpoint: EndpointRepresentation
+        self, endpoint: "EndpointRepresentation"
     ) -> str:
         """Serialise endpoint metadata into a structured text block."""
         sections: list[str] = [
@@ -275,6 +375,26 @@ class PromptPreparation:
         if endpoint.tags:
             sections.append(f"**Tags:** {', '.join(endpoint.tags)}")
 
+        # ── Auth schemes ─────────────────────────────────────────────
+        if endpoint.auth_schemes:
+            sections.append("\n### Authentication (already injected into request)")
+            lines: list[str] = []
+            for scheme in endpoint.auth_schemes:
+                if scheme.auth_type == "api_key_query":
+                    lines.append(
+                        f"- **{scheme.scheme_name}** ({scheme.auth_type}): "
+                        f"query param `{scheme.query_param_name}` = "
+                        f"`{scheme.postman_value_template}` "
+                        f"(env var: `{scheme.env_var_name}`)"
+                    )
+                else:
+                    lines.append(
+                        f"- **{scheme.scheme_name}** ({scheme.auth_type}): "
+                        f"header `{scheme.header_name}: {scheme.postman_value_template}` "
+                        f"(env var: `{scheme.env_var_name}`)"
+                    )
+            sections.append("\n".join(lines))
+
         # ── Parameters ────────────────────────────────────────────────
         if endpoint.parameters:
             sections.append("\n### Parameters")
@@ -286,9 +406,10 @@ class PromptPreparation:
             sections.append(
                 f"**Content-Type:** {endpoint.request_body.content_type}"
             )
+            trimmed_body = _truncate_schema(endpoint.request_body.raw)
             sections.append(
                 "```json\n"
-                + json.dumps(endpoint.request_body.raw, indent=2)
+                + json.dumps(trimmed_body, indent=2)
                 + "\n```"
             )
 
@@ -298,9 +419,10 @@ class PromptPreparation:
             for status_code, schema_obj in endpoint.responses.items():
                 sections.append(f"\n**{status_code}** ({schema_obj.content_type})")
                 if schema_obj.raw:
+                    trimmed_response = _truncate_schema(schema_obj.raw)
                     sections.append(
                         "```json\n"
-                        + json.dumps(schema_obj.raw, indent=2, default=str)
+                        + json.dumps(trimmed_response, indent=2, default=str)
                         + "\n```"
                     )
 

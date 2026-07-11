@@ -18,6 +18,7 @@ from models.endpoint import (
     ParameterLocation,
     SchemaObject,
 )
+from services.auth_resolver import AuthResolver
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,12 @@ class OpenAPIParser:
         # Global security (used as fallback when operation has none)
         global_security: list[dict[str, list[str]]] = spec.get("security", [])
 
+        # Build a resolver from the spec-level securitySchemes
+        security_schemes: dict[str, Any] = (
+            spec.get("components", {}).get("securitySchemes", {})
+        )
+        auth_resolver = AuthResolver(security_schemes)
+
         for path, path_item in paths.items():
             if not isinstance(path_item, dict):
                 logger.warning("Skipping non-dict path item: %s", path)
@@ -86,6 +93,7 @@ class OpenAPIParser:
                         path_params_raw=path_params_raw,
                         global_security=global_security,
                         spec=spec,
+                        auth_resolver=auth_resolver,
                     )
                     endpoints.append(ep)
                 except Exception:
@@ -110,6 +118,7 @@ class OpenAPIParser:
         path_params_raw: list[dict[str, Any]],
         global_security: list[dict[str, list[str]]],
         spec: dict[str, Any],
+        auth_resolver: AuthResolver,
     ) -> EndpointRepresentation:
         """Assemble a single ``EndpointRepresentation`` from raw dicts."""
 
@@ -119,6 +128,8 @@ class OpenAPIParser:
             operation.get("parameters", []),
             spec,
         )
+
+        endpoint_security = operation.get("security", global_security)
 
         return EndpointRepresentation(
             path=path,
@@ -134,7 +145,8 @@ class OpenAPIParser:
             responses=self._parse_responses(
                 operation.get("responses", {}), spec
             ),
-            security=operation.get("security", global_security),
+            security=endpoint_security,
+            auth_schemes=auth_resolver.resolve(endpoint_security),
         )
 
     # ------------------------------------------------------------------

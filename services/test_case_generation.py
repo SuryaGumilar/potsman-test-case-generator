@@ -157,6 +157,7 @@ class TestCaseGeneration:
             endpoint_path=endpoint.path,
             endpoint_method=endpoint.method.value,
             test_output=test_output,
+            auth_schemes=endpoint.auth_schemes,
         )
 
     # ------------------------------------------------------------------

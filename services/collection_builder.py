@@ -16,6 +16,7 @@ import re
 import uuid
 from typing import Any
 
+from models.auth import ResolvedAuthScheme
 from models.llm import GeneratedTestCase
 
 logger = logging.getLogger(__name__)
@@ -163,6 +164,9 @@ class CollectionBuilder:
         pt = test_case.test_output.positive_test
         neg_array = test_case.test_output.negative_tests_array
 
+        # All resolved auth schemes for this endpoint (may be empty)
+        auth_schemes = test_case.auth_schemes
+
         # Human-readable base name used in both item names
         endpoint_label = f"{method} {path}"
 
@@ -173,6 +177,7 @@ class CollectionBuilder:
             base_url=base_url,
             label=endpoint_label,
             pt=pt,
+            auth_schemes=auth_schemes,
         )
 
         # ── 2. Negative Looping item ───────────────────────────────────
@@ -182,6 +187,7 @@ class CollectionBuilder:
             base_url=base_url,
             label=endpoint_label,
             neg_array=neg_array,
+            auth_schemes=auth_schemes,
         )
 
         return [positive_item, negative_item]
@@ -200,10 +206,12 @@ class CollectionBuilder:
         base_url: str,
         label: str,
         pt: Any,
+        auth_schemes: list[ResolvedAuthScheme] | None = None,
     ) -> dict[str, Any]:
         """Build the happy-path Postman item."""
         request = self._build_request(
-            method, path, base_url, body_override=pt.payload
+            method, path, base_url, body_override=pt.payload,
+            auth_schemes=auth_schemes or [],
         )
         item: dict[str, Any] = {
             "name": f"{label} - Positive",
@@ -226,6 +234,7 @@ class CollectionBuilder:
         base_url: str,
         label: str,
         neg_array: list[dict[str, Any]],
+        auth_schemes: list[ResolvedAuthScheme] | None = None,
     ) -> dict[str, Any]:
         """
         Build the single looping Postman item that cycles through every
@@ -290,6 +299,42 @@ class CollectionBuilder:
         pm.variables.set("_neg_description",
             scenario ? (scenario.description || "") : "");
 
+        // Apply path parameter overrides (URL template variables, e.g. {{user_id}})
+        // pm.variables.set is the correct approach: Postman resolves {{key}} in the URL
+        // from the variable scope at send time, so setting a local variable here is enough.
+        var injectedParamKeys = [];
+        if (scenario && scenario.path_params && typeof scenario.path_params === "object") {{
+            Object.entries(scenario.path_params).forEach(function(entry) {{
+                var key = entry[0];
+                var val = String(entry[1]);
+                injectedParamKeys.push("path:" + key);
+                pm.variables.set(key, val);
+            }});
+        }}
+
+        // Apply query parameter overrides (appended after ? in the URL)
+        if (scenario && scenario.query_params && typeof scenario.query_params === "object") {{
+            var queryParams = scenario.query_params;
+            var queryParamsToAdd = [];
+            Object.keys(queryParams).forEach(function(key) {{
+                var val = String(queryParams[key]);
+                injectedParamKeys.push("query:" + key);
+                // Update an existing query param if present, otherwise add new
+                var existing = pm.request.url.query.get(key);
+                if (existing !== null) {{
+                    pm.request.url.query.each(function(param) {{
+                        if (param.key === key) {{ param.value = val; }}
+                    }});
+                }} else {{
+                    queryParamsToAdd.push({{ key: key, value: val }});
+                }}
+            }});
+            if (queryParamsToAdd.length > 0) {{
+                pm.request.url.addQueryParams(queryParamsToAdd);
+            }}
+        }}
+        pm.variables.set("_neg_injected_param_keys", JSON.stringify(injectedParamKeys));
+
         // Save the remaining queue
         pm.variables.set(QUEUE_KEY, JSON.stringify(queue));"""
 
@@ -326,13 +371,13 @@ class CollectionBuilder:
             pm.variables.unset("current_negative_payload");
             pm.variables.unset("_neg_expected_status");
             pm.variables.unset("_neg_description");
-            // Continue to the next request in the collection
-            pm.execution.setNextRequest(null);
+            pm.variables.unset("_neg_injected_param_keys");
         }}"""
 
         # ── Request: body uses the {{current_negative_payload}} variable
         request = self._build_request(
-            method, path, base_url, body_override=None
+            method, path, base_url, body_override=None,
+            auth_schemes=auth_schemes or [],
         )
         # Override the raw body with the Postman variable template
         if method in ("POST", "PUT", "PATCH") or neg_array:
@@ -368,6 +413,7 @@ class CollectionBuilder:
         path: str,
         base_url: str,
         body_override: dict[str, Any] | None = None,
+        auth_schemes: list[ResolvedAuthScheme] | None = None,
     ) -> dict[str, Any]:
         """
         Build a Postman ``request`` object with method, URL, headers, and body.
@@ -377,7 +423,16 @@ class CollectionBuilder:
         body_override : dict | None
             When provided, serialise this dict as the raw body instead of
             the empty placeholder.  Pass ``None`` for no-body endpoints.
+        auth_schemes : list[ResolvedAuthScheme] | None
+            All resolved auth schemes for this endpoint.  For each scheme:
+            - Header-based (bearer, basic, api_key_header, api_key_cookie,
+              oauth2, openidconnect) → injected as a Postman header.
+            - Query-param-based (api_key_query) → appended to ``url.query``.
+            Multiple schemes are all injected (AND semantics — the request
+            carries every credential the server may check).
         """
+        schemes: list[ResolvedAuthScheme] = auth_schemes or []
+
         # Break path into segments, converting {var} or :var → {{var}}
         raw_segments = [s for s in path.strip("/").split("/") if s]
         url_segments: list[str] = []
@@ -407,6 +462,9 @@ class CollectionBuilder:
         postman_path = _PATH_VAR_RE.sub(r"{{\1}}", path)
         postman_path = re.sub(r":(\w+)", r"{{\1}}", postman_path)
 
+        # ── Separate header-based vs query-param-based auth ────────────────────
+        auth_headers, auth_query_params = self._split_auth_schemes(schemes)
+
         url_obj: dict[str, Any] = {
             "raw": f"{base_url}{postman_path}",
             "host": [base_url],
@@ -414,10 +472,12 @@ class CollectionBuilder:
         }
         if path_variables:
             url_obj["variable"] = path_variables
+        if auth_query_params:
+            url_obj["query"] = auth_query_params
 
         request: dict[str, Any] = {
             "method": method,
-            "header": [],
+            "header": list(auth_headers),   # start with auth headers
             "url": url_obj,
         }
 
@@ -439,6 +499,41 @@ class CollectionBuilder:
             }
 
         return request
+
+    @staticmethod
+    def _split_auth_schemes(
+        schemes: list[ResolvedAuthScheme],
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        """
+        Partition resolved auth schemes into header entries and query-param
+        entries for the Postman URL object.
+
+        Returns
+        -------
+        (headers, query_params)
+            Both are lists of Postman key/value dicts ready to embed in the
+            request object.
+        """
+        headers: list[dict[str, str]] = []
+        query_params: list[dict[str, str]] = []
+
+        for scheme in schemes:
+            if scheme.auth_type == "api_key_query":
+                query_params.append({
+                    "key": scheme.query_param_name or scheme.env_var_name,
+                    "value": scheme.postman_value_template,
+                    "description": scheme.description,
+                })
+            else:
+                # All other types inject a header
+                if scheme.header_name:
+                    headers.append({
+                        "key": scheme.header_name,
+                        "value": scheme.postman_value_template,
+                        "description": scheme.description,
+                    })
+
+        return headers, query_params
 
     # ------------------------------------------------------------------
     # Event (script) objects

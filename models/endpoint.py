@@ -10,6 +10,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from models.auth import ResolvedAuthScheme
+
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -136,4 +138,12 @@ class EndpointRepresentation(BaseModel):
     security: list[dict[str, list[str]]] = Field(
         default_factory=list,
         description="Security requirements for this endpoint.",
+    )
+    auth_schemes: list[ResolvedAuthScheme] = Field(
+        default_factory=list,
+        description=(
+            "Fully-resolved auth schemes for this endpoint, derived from "
+            "the security field and components.securitySchemes. "
+            "Ready to inject into Postman requests."
+        ),
     )

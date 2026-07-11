@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from models.endpoint import EndpointRepresentation
+from services.auth_resolver import AuthResolver
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +72,7 @@ class EnvironmentBuilder:
         # 3. Path-template variables inferred from endpoints
         values.extend(self._infer_path_variables(endpoints))
 
-        # 4. Common auth placeholders
+        # 4. Auth placeholders (delegated to AuthResolver for consistency)
         values.extend(self._auth_placeholders(spec))
 
         # Deduplicate by variable name (first wins)
@@ -194,62 +195,30 @@ class EnvironmentBuilder:
         self, spec: dict[str, Any]
     ) -> list[dict[str, Any]]:
         """
-        Inspect ``components.securitySchemes`` and create convenient
-        placeholder variables for common auth patterns.
+        Inspect ``components.securitySchemes`` and create environment variable
+        placeholders for every auth scheme defined in the spec.
+
+        Delegates to :class:`AuthResolver` so variable names are always
+        identical to those injected into request headers by the
+        :class:`CollectionBuilder`.
         """
         placeholders: list[dict[str, Any]] = []
         schemes: dict[str, Any] = (
             spec.get("components", {}).get("securitySchemes", {})
         )
 
+        resolver = AuthResolver(schemes)
+
         for scheme_name, scheme_def in schemes.items():
-            scheme_type = scheme_def.get("type", "")
-
-            if scheme_type == "http":
-                http_scheme = scheme_def.get("scheme", "").lower()
-                if http_scheme == "bearer":
-                    placeholders.append(
-                        self._make_variable(
-                            "bearer_token",
-                            "",
-                            description=f"Bearer token for '{scheme_name}' auth.",
-                        )
-                    )
-                elif http_scheme == "basic":
-                    placeholders.append(
-                        self._make_variable(
-                            "basic_username",
-                            "",
-                            description=f"Username for '{scheme_name}' basic auth.",
-                        )
-                    )
-                    placeholders.append(
-                        self._make_variable(
-                            "basic_password",
-                            "",
-                            description=f"Password for '{scheme_name}' basic auth.",
-                        )
-                    )
-
-            elif scheme_type == "apiKey":
-                key_name = scheme_def.get("name", scheme_name)
+            for env_var_key, description in resolver.env_var_names_for_scheme(
+                scheme_name, scheme_def
+            ):
                 placeholders.append(
                     self._make_variable(
-                        f"api_key_{key_name}",
-                        "",
-                        description=(
-                            f"API key for '{scheme_name}' "
-                            f"(sent in {scheme_def.get('in', 'header')})."
-                        ),
-                    )
-                )
-
-            elif scheme_type == "oauth2":
-                placeholders.append(
-                    self._make_variable(
-                        "oauth2_access_token",
-                        "",
-                        description=f"OAuth2 access token for '{scheme_name}'.",
+                        key=env_var_key,
+                        value="",
+                        enabled=True,
+                        description=description,
                     )
                 )
 
