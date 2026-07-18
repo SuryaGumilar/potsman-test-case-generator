@@ -257,8 +257,13 @@ class CollectionBuilder:
         queue_key = f"_neg_queue_{method}_{slug}"
         item_name = f"{label} - Negative Looping"
 
-        # Serialise the full array as a JSON literal for embedding
-        neg_array_json = json.dumps(neg_array, indent=None, ensure_ascii=False)
+        # Serialise the full array as a JSON literal for embedding.
+        # neg_array contains NegativeTestScenario Pydantic models, so we must
+        # convert them to plain dicts first; exclude_none keeps the payload lean.
+        neg_array_serialisable = [
+            s.model_dump(exclude_none=True) for s in neg_array
+        ]
+        neg_array_json = json.dumps(neg_array_serialisable, indent=None, ensure_ascii=False)
 
         # ── Pre-request script ────────────────────────────────────────
         #
@@ -354,8 +359,15 @@ class CollectionBuilder:
             pm.response.to.have.status(expectedStatus);
         }});
 
-        pm.test("Response is an error (>= 400)", function () {{
-            pm.expect(pm.response.code).to.be.at.least(400);
+        // Clean up path-param local variables set by the pre-request script.
+        // This MUST happen after every iteration, not just at queue exhaustion,
+        // so that invalid path values never bleed into the next Postman request.
+        var injectedKeysRaw = pm.variables.get("_neg_injected_param_keys");
+        var injectedKeys = injectedKeysRaw ? JSON.parse(injectedKeysRaw) : [];
+        injectedKeys.forEach(function(tagged) {{
+            if (tagged.indexOf("path:") === 0) {{
+                pm.variables.unset(tagged.slice(5)); // remove "path:" prefix
+            }}
         }});
 
         // Check remaining queue
@@ -366,7 +378,7 @@ class CollectionBuilder:
             // More scenarios to run — loop back to this request
             pm.execution.setNextRequest(pm.info.requestName);
         }} else {{
-            // All scenarios exhausted — clean up temporary variables
+            // All scenarios exhausted — clean up all temporary variables
             pm.variables.unset(QUEUE_KEY);
             pm.variables.unset("current_negative_payload");
             pm.variables.unset("_neg_expected_status");

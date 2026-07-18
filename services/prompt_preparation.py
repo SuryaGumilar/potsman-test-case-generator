@@ -102,17 +102,12 @@ _OUTPUT_SCHEMA: dict[str, Any] = {
             ),
             "items": {
                 "type": "object",
-                "required": ["technique", "payload", "expected_status"],
+                "required": ["description", "payload", "expected_status"],
                 "additionalProperties": False,
                 "properties": {
-                    "technique": {
+                    "description": {
                         "type": "string",
-                        "enum": ["EP", "BVA"],
-                        "description": (
-                            "Testing technique used: "
-                            "'EP' = Equivalence Partitioning (invalid class), "
-                            "'BVA' = Boundary Value Analysis (just outside valid range)."
-                        ),
+                        "description": "One sentence explaining what makes this input invalid.",
                     },
                     "payload": {
                         "description": (
@@ -296,7 +291,7 @@ class PromptPreparation:
             "  * Must include `pm.test()` assertions for:\n"
             "    – The expected success status code.\n"
             "    – Response body shape / key fields.\n"
-            "    – When relevant, check header Content-Type includes 'application/json' as a string, not regex.\n"
+            "    – When relevant, check header Content-Type to include 'application/json'.\n"
             "  * **Variable naming — CRITICAL**: when persisting values for\n"
             "    downstream requests use `pm.environment.set(\"key\", value)` where\n"
             "    the key name MUST match exactly:\n"
@@ -334,7 +329,7 @@ class PromptPreparation:
             "- **Mixed endpoints** (body + notable params): mix scenarios — some mutating "
             "  the body, some mutating params, and optionally some mutating both.\n\n"
             "Each entry MUST have:\n"
-            "- `technique` — `\"EP\"` or `\"BVA\"`.\n"
+            "- `description` — one sentence explaining what makes this input invalid.\n"
             "- `payload` — the bad-input request body dict, or `null`.\n"
             "- `path_params` — dict of path parameter name → invalid value, or `null`.\n"
             "- `query_params` — dict of query parameter name → invalid value, or `null`.\n"

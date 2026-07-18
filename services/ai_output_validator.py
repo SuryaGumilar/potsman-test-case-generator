@@ -4,9 +4,9 @@ Module 7 — AIOutputValidator
 Validates and sanitises the structured output returned by the LLM
 before it is injected into the Postman collection.
 
-Validation layers (updated for v2 schema):
+Validation layers (updated for v3 schema):
 1. **Schema conformance** — positive_test fields present and correct types;
-   negative_tests_array is a non-empty list of valid dicts.
+   negative_tests_array is a non-empty list of valid NegativeTestScenario objects.
 2. **Script safety** — no ``require()``, ``eval()``, ``child_process``, etc.
 3. **Lightweight syntax** — balanced braces/brackets, no obvious truncation.
 4. **Quality heuristic** — positive post_request_script has ``pm.test``;
@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from models.llm import LLMTestOutput, PositiveTest
+from models.llm import LLMTestOutput, NegativeTestScenario, PositiveTest
 
 logger = logging.getLogger(__name__)
 
@@ -156,18 +156,21 @@ class AIOutputValidator:
             return  # Can't iterate further
 
         for i, entry in enumerate(output.negative_tests_array):
-            if not isinstance(entry, dict):
+            if not isinstance(entry, NegativeTestScenario):
                 result.errors.append(
-                    f"negative_tests_array[{i}] must be a dict, "
+                    f"negative_tests_array[{i}] must be a NegativeTestScenario, "
                     f"got {type(entry).__name__}."
                 )
                 continue
 
-            for required_key in ("technique", "payload", "expected_status"):
-                if required_key not in entry:
+            # description, payload, and expected_status are required fields on the model;
+            # Pydantic already enforces their presence at parse time, but we
+            # do a belt-and-braces check here for extra safety.
+            for required_attr in ("description", "payload", "expected_status"):
+                if not hasattr(entry, required_attr):
                     result.errors.append(
-                        f"negative_tests_array[{i}] missing required key "
-                        f"'{required_key}'."
+                        f"negative_tests_array[{i}] missing required attribute "
+                        f"'{required_attr}'."
                     )
 
     # ------------------------------------------------------------------
@@ -252,11 +255,10 @@ class AIOutputValidator:
             )
 
         for i, entry in enumerate(output.negative_tests_array):
-            if not isinstance(entry, dict):
+            if not isinstance(entry, NegativeTestScenario):
                 continue
-            technique = entry.get("technique", "")
-            if technique not in _VALID_TECHNIQUES:
+            if entry.technique not in _VALID_TECHNIQUES:
                 result.warnings.append(
-                    f"negative_tests_array[{i}].technique is '{technique}', "
+                    f"negative_tests_array[{i}].technique is '{entry.technique}', "
                     f"expected one of {sorted(_VALID_TECHNIQUES)}."
                 )

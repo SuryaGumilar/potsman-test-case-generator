@@ -72,9 +72,9 @@ class NegativeTestScenario(BaseModel):
     without needing to inspect the URL template at runtime.
     """
 
-    technique: str = Field(
+    description: str = Field(
         ...,
-        description="Testing technique used: 'EP' (Equivalence Partitioning) or 'BVA' (Boundary Value Analysis).",
+        description="One sentence explaining what makes this input invalid.",
     )
     payload: dict[str, Any] | None = Field(
         default=None,
@@ -127,11 +127,11 @@ class LLMTestOutput(BaseModel):
     negative_tests_array: list[NegativeTestScenario] = Field(
         default_factory=list,
         description=(
-            "An array of negative-test scenario objects, each targeting one "
-            "bad-input case. Use 'path_params' for URL path variable overrides "
-            "and 'query_params' for query string overrides — never mix them "
-            "into a single flat dict. At least one of 'payload', 'path_params', "
-            "or 'query_params' must be non-null per scenario."
+            "An array of negative-test scenario objects. Each entry describes "
+            "one bad-input case with a human-readable 'description', an optional "
+            "'payload' for request-body mutation, optional 'path_params' and "
+            "'query_params' for parameter overrides, and the 'expected_status' "
+            "HTTP code the API should return."
         ),
     )
 
