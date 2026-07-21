@@ -1,6 +1,4 @@
 """
-Module 1 — OpenAPIValidator
-
 Validates that the uploaded file is a structurally sound OpenAPI 3.x
 specification before any further processing takes place.
 """
@@ -21,8 +19,6 @@ _VALID_HTTP_METHODS = frozenset(
 
 class OpenAPIValidator:
     """
-    Validates raw spec content against OpenAPI 3.x structural requirements.
-
     Checks performed (in order):
     1. Root must be a ``dict``.
     2. ``openapi`` field present and in the ``3.x.x`` range.
@@ -39,19 +35,8 @@ class OpenAPIValidator:
         {"summary", "description", "servers", "parameters", "$ref"}
     )
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
 
     def validate(self, spec: dict[str, Any]) -> None:
-        """
-        Run all validation checks on *spec*.
-
-        Raises
-        ------
-        ValueError
-            With a descriptive message on the first structural error found.
-        """
         if not isinstance(spec, dict):
             raise ValueError(
                 "Spec must be a JSON object (dict). "
@@ -63,16 +48,7 @@ class OpenAPIValidator:
         self._check_paths(spec)
         logger.info("OpenAPI spec validation passed.")
 
-    # ------------------------------------------------------------------
-    # Internal checks
-    # ------------------------------------------------------------------
-
     def _check_version(self, spec: dict[str, Any]) -> str:
-        """
-        Validate the ``openapi`` version field is present and 3.x.
-
-        Returns the parsed version string on success.
-        """
         version = spec.get("openapi")
         if version is None:
             raise ValueError(
@@ -82,7 +58,7 @@ class OpenAPIValidator:
 
         version_str = str(version).strip()
 
-        # Accept 3.0.0 … 3.9.x  (covers 3.0 and 3.1 families)
+        # Accept 3.x.x
         if not re.match(r"^3\.\d+\.\d+$", version_str):
             raise ValueError(
                 f"Unsupported OpenAPI version '{version_str}'. "
@@ -93,7 +69,6 @@ class OpenAPIValidator:
         return version_str
 
     def _check_info(self, spec: dict[str, Any]) -> None:
-        """Ensure ``info`` exists and has required sub-fields."""
         info = spec.get("info")
         if not isinstance(info, dict):
             raise ValueError(

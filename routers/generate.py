@@ -1,9 +1,3 @@
-"""
-/generate-tests router — the single public endpoint that accepts an
-OpenAPI spec file and returns a ZIP archive containing the Postman
-Collection and Environment JSON files.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -32,9 +26,7 @@ router = APIRouter(tags=["Generation"])
 # Maximum number of LLM retries per endpoint when validation fails
 MAX_LLM_RETRIES = 3
 
-# ---------------------------------------------------------------------------
 # Service singletons (swap for DI container when the app grows)
-# ---------------------------------------------------------------------------
 validator = OpenAPIValidator()
 parser = OpenAPIParser()
 sorter = EndpointSorter()
@@ -46,10 +38,7 @@ collection_builder = CollectionBuilder()
 downloader = Downloader()
 
 
-# ---------------------------------------------------------------------------
 # LLM processing loop with retry
-# ---------------------------------------------------------------------------
-
 async def _generate_with_retries(
     endpoint,
     prompt: str,
@@ -70,7 +59,7 @@ async def _generate_with_retries(
     last_error: str = ""
 
     for attempt in range(1, max_retries + 1):
-        # ── LLM call ─────────────────────────────────────────────────
+        # LLM call
         try:
             test_case = await test_gen.generate(endpoint, prompt)
         except RuntimeError as exc:
@@ -101,7 +90,7 @@ async def _generate_with_retries(
             )
             continue
 
-        # ── Validate AI output ───────────────────────────────────────
+        # Validate AI output
         try:
             test_case.test_output = ai_validator.validate(
                 test_case.test_output
@@ -118,7 +107,7 @@ async def _generate_with_retries(
             )
             continue
 
-        # ── Success ──────────────────────────────────────────────────
+        # Success
         if attempt > 1:
             logger.info(
                 "Succeeded on attempt %d for %s %s.",
@@ -139,10 +128,7 @@ async def _generate_with_retries(
     )
 
 
-# ---------------------------------------------------------------------------
 # Endpoint
-# ---------------------------------------------------------------------------
-
 @router.post(
     "/generate-tests",
     summary="Generate Postman test collection from an OpenAPI 3.x spec",
@@ -181,7 +167,7 @@ async def generate_tests(
     8. Package Collection + Environment into a ZIP and stream back.
     """
 
-    # --- 0. Read & deserialise -------------------------------------------
+    # 1. Read & deserialise
     content = await file.read()
     try:
         spec = yaml.safe_load(content)
@@ -197,7 +183,7 @@ async def generate_tests(
             detail="Uploaded file did not deserialise to a JSON object.",
         )
 
-    # --- 1. Validate -----------------------------------------------------
+    # 2. Validate
     try:
         validator.validate(spec)
     except ValueError as exc:
@@ -206,7 +192,7 @@ async def generate_tests(
             detail=f"OpenAPI validation failed: {exc}",
         )
 
-    # --- 2. Parse --------------------------------------------------------
+    # 3. Parse
     try:
         endpoints = parser.parse(spec)
     except Exception as exc:
@@ -221,14 +207,16 @@ async def generate_tests(
             detail="No valid endpoints found in the uploaded spec.",
         )
 
-    # --- 3. Sort ---------------------------------------------------------
+    # 4. Sort
     endpoints = sorter.sort(endpoints)
 
-    # --- 4. Environment --------------------------------------------------
+    # 5. Environment
     environment = env_builder.build(spec, endpoints)
 
-    # --- 5-6. LLM loop: prompt → generate → validate (with retry) -------
+    # 5-6. LLM loop through endpoints with retry
     generated_cases: list[GeneratedTestCase] = []
+
+    failed_endpoints: list[str] = []
 
     for i, endpoint in enumerate(endpoints, 1):
         logger.info(
@@ -239,25 +227,51 @@ async def generate_tests(
             endpoint.path,
         )
         prompt = prompt_prep.prepare(endpoint)
-        test_case = await _generate_with_retries(endpoint, prompt)
-        generated_cases.append(test_case)
+        try:
+            test_case = await _generate_with_retries(endpoint, prompt)
+            generated_cases.append(test_case)
+        except HTTPException as exc:
+            endpoint_label = f"{endpoint.method.value.upper()} {endpoint.path}"
+            failed_endpoints.append(endpoint_label)
+            logger.warning(
+                "Skipping endpoint %s after all retries exhausted: %s",
+                endpoint_label,
+                exc.detail,
+            )
 
         # Cooldown between LLM calls to avoid rate-limiting
         if i < len(endpoints):
             logger.info(
-                "Waiting 15 s before processing next endpoint (%d/%d done)…",
+                "Waiting 5 s before processing next endpoint (%d/%d done)…",
                 i,
                 len(endpoints),
             )
-            await asyncio.sleep(15)
+            await asyncio.sleep(5)
+
+    if not generated_cases:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "All endpoints failed LLM generation. "
+                f"Failed: {', '.join(failed_endpoints)}"
+            ),
+        )
+
+    if failed_endpoints:
+        logger.warning(
+            "%d endpoint(s) were skipped due to LLM failures: %s",
+            len(failed_endpoints),
+            ", ".join(failed_endpoints),
+        )
 
     logger.info(
-        "Generated test scripts for %d/%d endpoints.",
+        "Generated test scripts for %d/%d endpoints (%d skipped).",
         len(generated_cases),
         len(endpoints),
+        len(failed_endpoints),
     )
 
-    # --- 7. Build collection ---------------------------------------------
+    # 7. Build collection
     collection_name = (
         spec.get("info", {}).get("title", "Untitled API") + " Tests"
     )
@@ -267,7 +281,7 @@ async def generate_tests(
         environment=environment,
     )
 
-    # --- 8. Package & stream ZIP -----------------------------------------
+    # 8. Package & stream ZIP
     zip_buffer = downloader.package_zip_bytes(
         collection=collection,
         environment=environment,

@@ -1,16 +1,14 @@
 """
-Module 7 — AIOutputValidator
-
 Validates and sanitises the structured output returned by the LLM
 before it is injected into the Postman collection.
 
-Validation layers (updated for v3 schema):
+Validation layers:
 1. **Schema conformance** — positive_test fields present and correct types;
    negative_tests_array is a non-empty list of valid NegativeTestScenario objects.
 2. **Script safety** — no ``require()``, ``eval()``, ``child_process``, etc.
 3. **Lightweight syntax** — balanced braces/brackets, no obvious truncation.
 4. **Quality heuristic** — positive post_request_script has ``pm.test``;
-   each negative entry has a recognised technique tag (EP | BVA).
+   negative array not empty.
 """
 
 from __future__ import annotations
@@ -25,9 +23,7 @@ from models.llm import LLMTestOutput, NegativeTestScenario, PositiveTest
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
 # Blocked patterns
-# ---------------------------------------------------------------------------
 
 # Most patterns are case-insensitive
 _BLOCKED_CI: list[re.Pattern[str]] = [
@@ -57,8 +53,6 @@ _BLOCKED_CS: list[re.Pattern[str]] = [
 
 _BLOCKED_PATTERNS: list[re.Pattern[str]] = _BLOCKED_CI + _BLOCKED_CS
 
-_VALID_TECHNIQUES = {"EP", "BVA"}
-
 
 @dataclass
 class ValidationResult:
@@ -80,10 +74,7 @@ class AIOutputValidator:
     raise ``ValueError`` if the output is fundamentally broken.
     """
 
-    # ------------------------------------------------------------------
     # Public API
-    # ------------------------------------------------------------------
-
     def validate(self, output: LLMTestOutput) -> LLMTestOutput:
         """
         Validate and return a (possibly sanitised) copy of the output.
@@ -123,10 +114,7 @@ class AIOutputValidator:
         logger.debug("AIOutputValidator: output passed all checks.")
         return output
 
-    # ------------------------------------------------------------------
     # 1. Schema conformance
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _check_schema(output: LLMTestOutput, result: ValidationResult) -> None:
         """Verify the positive_test fields and negative_tests_array structure."""
@@ -163,9 +151,6 @@ class AIOutputValidator:
                 )
                 continue
 
-            # description, payload, and expected_status are required fields on the model;
-            # Pydantic already enforces their presence at parse time, but we
-            # do a belt-and-braces check here for extra safety.
             for required_attr in ("description", "payload", "expected_status"):
                 if not hasattr(entry, required_attr):
                     result.errors.append(
@@ -173,10 +158,7 @@ class AIOutputValidator:
                         f"'{required_attr}'."
                     )
 
-    # ------------------------------------------------------------------
     # 2. Safety
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _check_script_safety(
         script: str, field_name: str, result: ValidationResult
@@ -193,10 +175,7 @@ class AIOutputValidator:
                     f"'{match.group()}' at position {match.start()}."
                 )
 
-    # ------------------------------------------------------------------
     # 3. Lightweight syntax check
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _check_syntax(
         script: str, field_name: str, result: ValidationResult
@@ -227,38 +206,20 @@ class AIOutputValidator:
                     f"(depth delta = {depth}). Script may be truncated."
                 )
 
-    # ------------------------------------------------------------------
     # 4. Quality heuristics
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _check_quality(
         output: LLMTestOutput, result: ValidationResult
     ) -> None:
-        """
-        Soft checks:
-        - positive post_request_script should have at least one pm.test() call.
-        - Each negative entry's technique should be "EP" or "BVA".
-        - Warn if negative_tests_array is empty (no coverage).
-        """
         post = output.positive_test.post_request_script.strip()
         if post and "pm.test(" not in post:
-            result.warnings.append(
+            result.errors.append(
                 "positive_test.post_request_script does not contain any "
                 "'pm.test()' calls. The LLM may have misunderstood the task."
             )
 
         if not output.negative_tests_array:
-            result.warnings.append(
+            result.errors.append(
                 "negative_tests_array is empty. "
-                "No negative / boundary-value test coverage was generated."
+                "No negative test coverage was generated."
             )
-
-        for i, entry in enumerate(output.negative_tests_array):
-            if not isinstance(entry, NegativeTestScenario):
-                continue
-            if entry.technique not in _VALID_TECHNIQUES:
-                result.warnings.append(
-                    f"negative_tests_array[{i}].technique is '{entry.technique}', "
-                    f"expected one of {sorted(_VALID_TECHNIQUES)}."
-                )

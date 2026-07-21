@@ -33,9 +33,6 @@ class AuthResolver:
     def __init__(self, security_schemes: dict[str, Any]) -> None:
         self._schemes = security_schemes
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
 
     def resolve(
         self,
@@ -113,10 +110,7 @@ class AuthResolver:
 
         return results
 
-    # ------------------------------------------------------------------
     # Scheme resolution
-    # ------------------------------------------------------------------
-
     def _resolve_scheme(
         self, scheme_name: str, scheme_def: dict[str, Any]
     ) -> ResolvedAuthScheme | None:
@@ -143,10 +137,7 @@ class AuthResolver:
             )
             return None
 
-    # ------------------------------------------------------------------
     # Per-type resolvers
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _resolve_http(
         scheme_name: str, scheme_def: dict[str, Any]

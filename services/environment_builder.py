@@ -1,6 +1,4 @@
 """
-Module 4 — EnvironmentBuilder
-
 Constructs a Postman Environment JSON that accompanies the generated
 collection, pre-populating variables like ``base_url``, auth tokens,
 and any spec-level ``servers`` entries.
@@ -34,10 +32,7 @@ class EnvironmentBuilder:
     https://schema.postman.com/collection/latest/docs/index.html
     """
 
-    # ------------------------------------------------------------------
     # Public API
-    # ------------------------------------------------------------------
-
     def build(
         self,
         spec: dict[str, Any],
@@ -97,10 +92,7 @@ class EnvironmentBuilder:
         )
         return environment
 
-    # ------------------------------------------------------------------
     # Server / base URL extraction
-    # ------------------------------------------------------------------
-
     def _extract_base_url(self, spec: dict[str, Any]) -> str:
         """
         Pull the first ``servers[].url`` or fall back to a sensible default.
@@ -157,10 +149,7 @@ class EnvironmentBuilder:
 
         return variables
 
-    # ------------------------------------------------------------------
     # Path-variable inference
-    # ------------------------------------------------------------------
-
     def _infer_path_variables(
         self, endpoints: list[EndpointRepresentation]
     ) -> list[dict[str, Any]]:
@@ -187,10 +176,7 @@ class EnvironmentBuilder:
 
         return variables
 
-    # ------------------------------------------------------------------
     # Auth placeholders
-    # ------------------------------------------------------------------
-
     def _auth_placeholders(
         self, spec: dict[str, Any]
     ) -> list[dict[str, Any]]:
@@ -224,10 +210,7 @@ class EnvironmentBuilder:
 
         return placeholders
 
-    # ------------------------------------------------------------------
     # Helpers
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _make_variable(
         key: str,

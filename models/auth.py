@@ -29,32 +29,6 @@ AuthType = Literal[
 
 
 class ResolvedAuthScheme(BaseModel):
-    """
-    A fully-resolved auth scheme ready for injection into a Postman request.
-
-    Attributes
-    ----------
-    scheme_name : str
-        The key from ``components.securitySchemes`` (e.g. ``"bearerAuth"``).
-    auth_type : AuthType
-        Normalised type used by the builder to decide what to inject.
-    header_name : str | None
-        For ``api_key_header`` / ``api_key_cookie`` / ``basic`` — the HTTP
-        header name to set (e.g. ``"X-API-Key"``, ``"Cookie"``,
-        ``"Authorization"``).
-    query_param_name : str | None
-        For ``api_key_query`` — the query-string key (e.g. ``"api_key"``).
-    env_var_name : str
-        The Postman environment variable that holds the credential value.
-        Matches the key created by ``EnvironmentBuilder._auth_placeholders``.
-    postman_value_template : str
-        The full value string to use in the header / query param, with the
-        env var reference already embedded
-        (e.g. ``"Bearer {{bearer_token}}"``, ``"{{api_key_X-API-Key}}"``)
-    description : str
-        Human-readable description for the Postman header entry.
-    """
-
     scheme_name: str = Field(..., description="Key from securitySchemes.")
     auth_type: AuthType = Field(..., description="Normalised auth mechanism.")
     header_name: str | None = Field(

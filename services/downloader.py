@@ -1,6 +1,4 @@
 """
-Module 9 — Downloader
-
 Packages the generated Postman Collection JSON and Environment JSON
 into a single ZIP archive and provides an in-memory ``BytesIO`` buffer
 or a persisted file path for streaming back to the client.
@@ -35,10 +33,7 @@ class Downloader:
     def __init__(self, output_dir: str = "generated_collections") -> None:
         self._output_dir = Path(output_dir)
 
-    # ------------------------------------------------------------------
     # In-memory ZIP (preferred for streaming responses)
-    # ------------------------------------------------------------------
-
     def package_zip_bytes(
         self,
         collection: dict[str, Any],
@@ -87,10 +82,7 @@ class Downloader:
         )
         return buf
 
-    # ------------------------------------------------------------------
     # On-disk ZIP
-    # ------------------------------------------------------------------
-
     def save(
         self,
         collection: dict[str, Any],
@@ -127,10 +119,7 @@ class Downloader:
         logger.info("Saved ZIP to %s", zip_path.resolve())
         return f"/download/{zip_filename}"
 
-    # ------------------------------------------------------------------
     # File retrieval
-    # ------------------------------------------------------------------
-
     def get_file_path(self, filename: str) -> Path:
         """
         Return the absolute ``Path`` for a previously-saved file.

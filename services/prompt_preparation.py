@@ -1,6 +1,4 @@
 """
-Module 5 — PromptPreparation
-
 Transforms an ``EndpointRepresentation`` into a structured prompt
 consisting of a **system message** (role + output format) and a
 **user message** (endpoint context) ready for the OpenAI chat-completions
@@ -57,7 +55,7 @@ def _truncate_schema(obj: Any, depth: int = 0) -> Any:
         return [_truncate_schema(obj[0], depth + 1)]
     return obj
 
-# ── JSON-Schema that the LLM must follow ──────────────────────────────────
+# JSON-Schema that the LLM must follow
 _OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["positive_test", "negative_tests_array"],
@@ -154,10 +152,7 @@ class PromptPreparation:
     :meth:`prepare` for backward-compatibility with the router.
     """
 
-    # ------------------------------------------------------------------
     # Public API
-    # ------------------------------------------------------------------
-
     def prepare(self, endpoint: EndpointRepresentation) -> str:
         """
         Produce the combined prompt string for a single endpoint.
@@ -197,10 +192,7 @@ class PromptPreparation:
             user_prompt,
         )
 
-    # ------------------------------------------------------------------
     # Auth-specific prompt addendum
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _auth_token_instructions(
         auth_schemes: list[ResolvedAuthScheme] | None = None,
@@ -259,10 +251,7 @@ class PromptPreparation:
             "   schema assertions — do NOT omit the assertions.\n"
         )
 
-    # ------------------------------------------------------------------
     # System prompt
-    # ------------------------------------------------------------------
-
     def _build_system_prompt(self) -> str:
         """Static system/role instructions for the LLM."""
         schema_str = json.dumps(_OUTPUT_SCHEMA, indent=2)
@@ -295,7 +284,7 @@ class PromptPreparation:
             "  * **Variable naming — CRITICAL**: when persisting values for\n"
             "    downstream requests use `pm.environment.set(\"key\", value)` where\n"
             "    the key name MUST match exactly:\n"
-            "    – Auth/bearer tokens: always use the key `\"bearer_token\"`.\n"
+            "    – Auth/bearer tokens: always use the key `\"token\"`.\n"
             "    – Path-variable IDs: use the exact path parameter name from\n"
             "      the dependent endpoint (e.g. store `user_id` if a later\n"
             "      endpoint uses `/users/{user_id}`).\n"
@@ -349,10 +338,7 @@ class PromptPreparation:
             f"```json\n{schema_str}\n```"
         )
 
-    # ------------------------------------------------------------------
     # User prompt (endpoint context)
-    # ------------------------------------------------------------------
-
     def _format_endpoint_context(
         self, endpoint: "EndpointRepresentation"
     ) -> str:
@@ -370,7 +356,7 @@ class PromptPreparation:
         if endpoint.tags:
             sections.append(f"**Tags:** {', '.join(endpoint.tags)}")
 
-        # ── Auth schemes ─────────────────────────────────────────────
+        # Auth schemes
         if endpoint.auth_schemes:
             sections.append("\n### Authentication (already injected into request)")
             lines: list[str] = []
@@ -390,12 +376,12 @@ class PromptPreparation:
                     )
             sections.append("\n".join(lines))
 
-        # ── Parameters ────────────────────────────────────────────────
+        # Parameters
         if endpoint.parameters:
             sections.append("\n### Parameters")
             sections.append(self._format_parameters(endpoint))
 
-        # ── Request body ──────────────────────────────────────────────
+        # Request body
         if endpoint.request_body:
             sections.append("\n### Request Body")
             sections.append(
@@ -408,7 +394,7 @@ class PromptPreparation:
                 + "\n```"
             )
 
-        # ── Responses ─────────────────────────────────────────────────
+        # Responses
         if endpoint.responses:
             sections.append("\n### Responses")
             for status_code, schema_obj in endpoint.responses.items():
@@ -421,17 +407,14 @@ class PromptPreparation:
                         + "\n```"
                     )
 
-        # ── Security ──────────────────────────────────────────────────
+        # Security
         if endpoint.security:
             sections.append("\n### Security Requirements")
             sections.append(json.dumps(endpoint.security, indent=2))
 
         return "\n".join(sections)
 
-    # ------------------------------------------------------------------
     # Helpers
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _format_parameters(endpoint: EndpointRepresentation) -> str:
         """Render parameters as a Markdown table."""

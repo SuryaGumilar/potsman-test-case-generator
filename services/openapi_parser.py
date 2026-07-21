@@ -1,6 +1,4 @@
 """
-Module 2 — OpenAPIParser
-
 Parses a validated OpenAPI 3.x spec dict into a list of
 ``EndpointRepresentation`` objects.  Also extracts global server /
 variable metadata for the EnvironmentBuilder.
@@ -36,10 +34,6 @@ class OpenAPIParser:
     - Merge path-level parameters into operation-level parameters.
     - Map parameters, request bodies, and response schemas to Pydantic models.
     """
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
 
     def parse(self, spec: dict[str, Any]) -> list[EndpointRepresentation]:
         """
@@ -106,10 +100,7 @@ class OpenAPIParser:
         logger.info("Parsed %d endpoints from spec.", len(endpoints))
         return endpoints
 
-    # ------------------------------------------------------------------
     # Endpoint assembly
-    # ------------------------------------------------------------------
-
     def _build_endpoint(
         self,
         path: str,
@@ -149,10 +140,8 @@ class OpenAPIParser:
             auth_schemes=auth_resolver.resolve(endpoint_security),
         )
 
-    # ------------------------------------------------------------------
-    # $ref resolution
-    # ------------------------------------------------------------------
 
+    # $ref resolution
     def _resolve_ref(self, ref: str, spec: dict[str, Any]) -> dict[str, Any]:
         """
         Resolve a ``$ref`` string (e.g. ``#/components/schemas/Pet``) to
@@ -205,10 +194,7 @@ class OpenAPIParser:
             return self._resolve_ref(ref, spec)
         return obj
 
-    # ------------------------------------------------------------------
     # Parameter handling
-    # ------------------------------------------------------------------
-
     def _parse_single_parameter(
         self, raw: dict[str, Any], spec: dict[str, Any]
     ) -> EndpointParameter:
@@ -260,10 +246,7 @@ class OpenAPIParser:
 
         return list(seen.values())
 
-    # ------------------------------------------------------------------
     # Request body
-    # ------------------------------------------------------------------
-
     def _parse_request_body(
         self, raw_body: dict[str, Any] | None, spec: dict[str, Any]
     ) -> SchemaObject | None:
@@ -290,10 +273,7 @@ class OpenAPIParser:
 
         return None
 
-    # ------------------------------------------------------------------
     # Responses
-    # ------------------------------------------------------------------
-
     def _parse_responses(
         self, raw_responses: dict[str, Any], spec: dict[str, Any]
     ) -> dict[str, SchemaObject]:

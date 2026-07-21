@@ -1,6 +1,4 @@
 """
-Module 3 — EndpointSorter
-
 Sorts parsed endpoints so that dependent operations are processed in a
 logical order.  Three-level sort:
 
@@ -52,10 +50,7 @@ class EndpointSorter:
     suitable for sequential test execution in Postman.
     """
 
-    # ------------------------------------------------------------------
     # Public API
-    # ------------------------------------------------------------------
-
     def sort(
         self, endpoints: list[EndpointRepresentation]
     ) -> list[EndpointRepresentation]:
@@ -86,10 +81,7 @@ class EndpointSorter:
         )
         return sorted_eps
 
-    # ------------------------------------------------------------------
     # Sort key
-    # ------------------------------------------------------------------
-
     def _sort_key(
         self, endpoint: EndpointRepresentation
     ) -> tuple[int, str, int, int, str]:
@@ -113,10 +105,7 @@ class EndpointSorter:
         detail = self._detail_flag(endpoint)
         return (is_auth, group, priority, detail, endpoint.path)
 
-    # ------------------------------------------------------------------
     # Helpers
-    # ------------------------------------------------------------------
-
     def _group_key(self, endpoint: EndpointRepresentation) -> str:
         """
         Return a grouping key — the first tag if available, otherwise
@@ -147,10 +136,7 @@ class EndpointSorter:
         last_segment = endpoint.path.rstrip("/").rsplit("/", 1)[-1]
         return 1 if _PATH_VAR_RE.fullmatch(last_segment) else 0
 
-    # ------------------------------------------------------------------
     # Auth-endpoint detection
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _is_auth_endpoint(endpoint: EndpointRepresentation) -> bool:
         """
@@ -183,10 +169,7 @@ class EndpointSorter:
         """Public accessor for auth-endpoint detection (used by other services)."""
         return self._is_auth_endpoint(endpoint)
 
-    # ------------------------------------------------------------------
     # Optional: explicit grouping (useful for debugging / display)
-    # ------------------------------------------------------------------
-
     def group_by_resource(
         self, endpoints: list[EndpointRepresentation]
     ) -> dict[str, list[EndpointRepresentation]]:

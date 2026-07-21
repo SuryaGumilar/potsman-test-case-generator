@@ -12,11 +12,7 @@ from pydantic import BaseModel, Field
 
 from models.auth import ResolvedAuthScheme
 
-
-# ---------------------------------------------------------------------------
 # Enums
-# ---------------------------------------------------------------------------
-
 class HttpMethod(str, Enum):
     """Standard HTTP methods supported by OpenAPI 3.x."""
 
@@ -29,7 +25,6 @@ class HttpMethod(str, Enum):
     OPTIONS = "options"
     TRACE = "trace"
 
-
 class ParameterLocation(str, Enum):
     """Where a parameter appears in the HTTP request (OpenAPI `in` field)."""
 
@@ -39,10 +34,7 @@ class ParameterLocation(str, Enum):
     COOKIE = "cookie"
 
 
-# ---------------------------------------------------------------------------
 # Sub-models
-# ---------------------------------------------------------------------------
-
 class EndpointParameter(BaseModel):
     """A single query-param, header, path-param, or cookie extracted from the spec."""
 
@@ -87,10 +79,7 @@ class SchemaObject(BaseModel):
     )
 
 
-# ---------------------------------------------------------------------------
 # Core model
-# ---------------------------------------------------------------------------
-
 class EndpointRepresentation(BaseModel):
     """
     Fully-resolved internal representation of a single API endpoint.

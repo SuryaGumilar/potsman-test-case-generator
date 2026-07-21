@@ -2,17 +2,8 @@
 Schema that the LLM is expected to return, plus the wrapper used by the
 test-case generation pipeline.
 
-New shape (v3):
-  The LLM now returns ONE structured object per endpoint containing:
-  - positive_test   : the happy-path payload + pre/post scripts.
-  - negative_tests_array : a list of bad-input payloads designed with
-                           Equivalence Partitioning and Boundary Value
-                           Analysis (no separate scripts required).
-
-  Each negative scenario now uses explicit ``path_params`` and
-  ``query_params`` sub-keys instead of a flat ``parameters`` dict,
-  so the CollectionBuilder can inject them into the correct location
-  without runtime URL-sniffing.
+The LLM returns ONE structured object per endpoint containing:
+positive_test and negative_tests_array
 """
 
 from __future__ import annotations
@@ -24,18 +15,8 @@ from pydantic import BaseModel, Field
 from models.auth import ResolvedAuthScheme
 
 
-# ---------------------------------------------------------------------------
 # Positive test
-# ---------------------------------------------------------------------------
-
 class PositiveTest(BaseModel):
-    """
-    The happy-path (valid-input) test case for a single endpoint.
-
-    Carries both the request payload and the Postman scripts that
-    assert the expected success response.
-    """
-
     payload: dict[str, Any] = Field(
         default_factory=dict,
         description=(
@@ -59,17 +40,13 @@ class PositiveTest(BaseModel):
     )
 
 
-# ---------------------------------------------------------------------------
 # Negative test scenario
-# ---------------------------------------------------------------------------
-
 class NegativeTestScenario(BaseModel):
     """
     A single negative-input test scenario.
 
     ``path_params`` and ``query_params`` are kept separate so the
-    CollectionBuilder can inject them into the right part of the request
-    without needing to inspect the URL template at runtime.
+    CollectionBuilder can inject them into the right part of the request.
     """
 
     description: str = Field(
@@ -107,17 +84,10 @@ class NegativeTestScenario(BaseModel):
     )
 
 
-# ---------------------------------------------------------------------------
 # LLM output root
-# ---------------------------------------------------------------------------
-
 class LLMTestOutput(BaseModel):
     """
     Root structured output expected from the LLM for a single endpoint.
-
-    Contains exactly:
-    - ``positive_test``        — one happy-path test with scripts.
-    - ``negative_tests_array`` — N bad-input payloads (EP + BVA driven).
     """
 
     positive_test: PositiveTest = Field(
@@ -136,10 +106,7 @@ class LLMTestOutput(BaseModel):
     )
 
 
-# ---------------------------------------------------------------------------
 # Pipeline hand-off model
-# ---------------------------------------------------------------------------
-
 class GeneratedTestCase(BaseModel):
     """
     Combines the parsed endpoint metadata with LLM-generated test data.

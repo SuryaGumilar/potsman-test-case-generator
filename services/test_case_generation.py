@@ -1,12 +1,6 @@
 """
-Module 6 — TestCaseGeneration
-
 Orchestrates the call to the LLM, parses the response, and returns
 a ``GeneratedTestCase``.
-
-The LLM client is **mockable by design**: inject any callable that
-matches the ``LLMClient`` protocol, or leave the default which calls
-the OpenAI-compatible chat-completions endpoint.
 """
 
 from __future__ import annotations
@@ -29,10 +23,7 @@ from services.prompt_preparation import PromptPreparation
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
 # Protocol for mockable LLM clients
-# ---------------------------------------------------------------------------
-
 class LLMClient(Protocol):
     """
     Any async callable that accepts a system prompt and a user prompt
@@ -44,10 +35,7 @@ class LLMClient(Protocol):
     ) -> str: ...
 
 
-# ---------------------------------------------------------------------------
 # Default OpenAI-compatible client
-# ---------------------------------------------------------------------------
-
 class OpenAIClient:
     """
     Calls an OpenAI-compatible ``/chat/completions`` endpoint.
@@ -99,10 +87,7 @@ class OpenAIClient:
         return content
 
 
-# ---------------------------------------------------------------------------
 # Service
-# ---------------------------------------------------------------------------
-
 class TestCaseGeneration:
     """
     Sends a prepared prompt to the configured LLM and parses the response
@@ -125,10 +110,7 @@ class TestCaseGeneration:
         self._llm = llm_client or OpenAIClient()
         self._prompt = prompt_service or PromptPreparation()
 
-    # ------------------------------------------------------------------
     # Public API
-    # ------------------------------------------------------------------
-
     async def generate(
         self, endpoint: EndpointRepresentation, prompt: str
     ) -> GeneratedTestCase:
@@ -160,10 +142,7 @@ class TestCaseGeneration:
             auth_schemes=endpoint.auth_schemes,
         )
 
-    # ------------------------------------------------------------------
     # LLM call
-    # ------------------------------------------------------------------
-
     async def _call_llm(
         self, system_prompt: str, user_prompt: str
     ) -> str:
@@ -198,10 +177,7 @@ class TestCaseGeneration:
                 f"LLM request failed: {exc}"
             ) from exc
 
-    # ------------------------------------------------------------------
     # Response parsing
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _parse_response(raw_response: str) -> LLMTestOutput:
         """
