@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 import yaml
@@ -8,6 +9,13 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, status
 from fastapi.responses import StreamingResponse
 
 from models.llm import GeneratedTestCase
+from models.job import (
+    JobState,
+    JobStatus,
+    PipelineStep,
+    StatusEvent,
+)
+from services.job_store import create_job, get_job
 from services.openapi_validator import OpenAPIValidator
 from services.openapi_parser import OpenAPIParser
 from services.endpoint_sorter import EndpointSorter
@@ -38,115 +46,322 @@ collection_builder = CollectionBuilder()
 downloader = Downloader()
 
 
-# LLM processing loop with retry
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _sse_line(event: StatusEvent) -> str:
+    """Serialise a StatusEvent as a single SSE data line (with trailing newlines)."""
+    payload = event.model_dump_json(exclude_none=True)
+    return f"data: {payload}\n\n"
+
+
 async def _generate_with_retries(
     endpoint,
     prompt: str,
+    job: JobState,
+    index: int,
+    total: int,
     *,
     max_retries: int = MAX_LLM_RETRIES,
-) -> GeneratedTestCase:
+) -> GeneratedTestCase | None:
     """
     Call the LLM for *endpoint*, validate the output, and retry up to
     *max_retries* times on validation or parsing failures.
 
-    Raises
-    ------
-    HTTPException (502)
-        If all retries are exhausted without a valid result.
-    HTTPException (502)
-        If the LLM call itself fails (network / auth error).
+    Pushes SSE events to *job* for every attempt.
+
+    Returns
+    -------
+    GeneratedTestCase
+        On success.
+    None
+        When all retries are exhausted (caller should skip this endpoint).
     """
+    method = endpoint.method.value.upper()
+    path = endpoint.path
     last_error: str = ""
 
     for attempt in range(1, max_retries + 1):
+        if attempt == 1:
+            await job.push(
+                StatusEvent.endpoint_started(method, path, index, total, attempt)
+            )
+        else:
+            await job.push(
+                StatusEvent.endpoint_retrying(
+                    method, path, index, total, attempt, last_error
+                )
+            )
+
         # LLM call
         try:
             test_case = await test_gen.generate(endpoint, prompt)
         except RuntimeError as exc:
             # Network / auth errors from the LLM client — no point retrying
-            logger.error(
-                "LLM call failed for %s %s: %s",
-                endpoint.method.value.upper(),
-                endpoint.path,
-                exc,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=(
-                    f"LLM service error for "
-                    f"{endpoint.method.value.upper()} {endpoint.path}: {exc}"
-                ),
-            )
+            last_error = str(exc)
+            logger.error("LLM call failed for %s %s: %s", method, path, exc)
+            # Treat as a permanent skip for this endpoint
+            break
         except ValueError as exc:
             # Parsing the raw LLM response failed — worth retrying
             last_error = str(exc)
             logger.warning(
                 "Attempt %d/%d — LLM response parse error for %s %s: %s",
-                attempt,
-                max_retries,
-                endpoint.method.value.upper(),
-                endpoint.path,
-                exc,
+                attempt, max_retries, method, path, exc,
             )
             continue
 
         # Validate AI output
         try:
-            test_case.test_output = ai_validator.validate(
-                test_case.test_output
-            )
+            test_case.test_output = ai_validator.validate(test_case.test_output)
         except ValueError as exc:
             last_error = str(exc)
             logger.warning(
                 "Attempt %d/%d — AI output validation failed for %s %s: %s",
-                attempt,
-                max_retries,
-                endpoint.method.value.upper(),
-                endpoint.path,
-                exc,
+                attempt, max_retries, method, path, exc,
             )
             continue
 
         # Success
         if attempt > 1:
-            logger.info(
-                "Succeeded on attempt %d for %s %s.",
-                attempt,
-                endpoint.method.value.upper(),
-                endpoint.path,
-            )
+            logger.info("Succeeded on attempt %d for %s %s.", attempt, method, path)
+        await job.push(StatusEvent.endpoint_done(method, path, index, total))
         return test_case
 
-    # All retries exhausted
-    raise HTTPException(
-        status_code=status.HTTP_502_BAD_GATEWAY,
-        detail=(
-            f"LLM failed after {max_retries} attempts for "
-            f"{endpoint.method.value.upper()} {endpoint.path}. "
-            f"Last error: {last_error}"
-        ),
+    # All retries (or permanent failure) exhausted
+    logger.warning("Skipping %s %s after all retries: %s", method, path, last_error)
+    await job.push(
+        StatusEvent.endpoint_skipped(method, path, index, total, last_error)
+    )
+    return None
+
+
+async def _run_pipeline(job_id: str, spec_bytes: bytes) -> None:
+    """
+    Background task: runs the full generation pipeline and pushes SSE events
+    into the job's queue.  Never raises — all errors are emitted as
+    ``fatal_error`` events.
+    """
+    job = get_job(job_id)
+    job.status = JobStatus.RUNNING
+
+    # ------------------------------------------------------------------
+    # Step 1 — Parse uploaded file
+    # ------------------------------------------------------------------
+    await job.push(StatusEvent.step_started(PipelineStep.PARSE_FILE, "Parsing uploaded file…"))
+    try:
+        spec = yaml.safe_load(spec_bytes)
+    except yaml.YAMLError as exc:
+        await job.finish_error(
+            f"Failed to parse uploaded file as JSON/YAML: {exc}",
+            step=PipelineStep.PARSE_FILE,
+        )
+        return
+
+    if not isinstance(spec, dict):
+        await job.finish_error(
+            "Uploaded file did not deserialise to a JSON object.",
+            step=PipelineStep.PARSE_FILE,
+        )
+        return
+    await job.push(StatusEvent.step_done(PipelineStep.PARSE_FILE, "File parsed successfully."))
+
+    # ------------------------------------------------------------------
+    # Step 2 — Validate OpenAPI spec
+    # ------------------------------------------------------------------
+    await job.push(StatusEvent.step_started(PipelineStep.VALIDATE, "Validating OpenAPI spec…"))
+    try:
+        validator.validate(spec)
+    except ValueError as exc:
+        await job.finish_error(
+            f"OpenAPI validation failed: {exc}",
+            step=PipelineStep.VALIDATE,
+        )
+        return
+    await job.push(StatusEvent.step_done(PipelineStep.VALIDATE, "OpenAPI spec is valid."))
+
+    # ------------------------------------------------------------------
+    # Step 3 — Parse spec into endpoint models
+    # ------------------------------------------------------------------
+    await job.push(StatusEvent.step_started(PipelineStep.PARSE_SPEC, "Extracting endpoints…"))
+    try:
+        endpoints = parser.parse(spec)
+    except Exception as exc:
+        await job.finish_error(
+            f"Failed to parse OpenAPI spec: {exc}",
+            step=PipelineStep.PARSE_SPEC,
+        )
+        return
+
+    if not endpoints:
+        await job.finish_error(
+            "No valid endpoints found in the uploaded spec.",
+            step=PipelineStep.PARSE_SPEC,
+        )
+        return
+    await job.push(
+        StatusEvent.step_done(
+            PipelineStep.PARSE_SPEC,
+            f"Found {len(endpoints)} endpoint(s).",
+        )
     )
 
+    # ------------------------------------------------------------------
+    # Step 4 — Sort endpoints
+    # ------------------------------------------------------------------
+    await job.push(StatusEvent.step_started(PipelineStep.SORT, "Sorting endpoints…"))
+    endpoints = sorter.sort(endpoints)
+    await job.push(StatusEvent.step_done(PipelineStep.SORT, "Endpoints sorted."))
 
-# Endpoint
+    # ------------------------------------------------------------------
+    # Step 5 — Build environment
+    # ------------------------------------------------------------------
+    await job.push(StatusEvent.step_started(PipelineStep.ENVIRONMENT, "Building environment variables…"))
+    environment = env_builder.build(spec, endpoints)
+    await job.push(StatusEvent.step_done(PipelineStep.ENVIRONMENT, "Environment built."))
+
+    # ------------------------------------------------------------------
+    # Step 6 — LLM loop
+    # ------------------------------------------------------------------
+    await job.push(
+        StatusEvent.step_started(
+            PipelineStep.LLM_LOOP,
+            f"Generating test cases for {len(endpoints)} endpoint(s)…",
+        )
+    )
+
+    generated_cases: list[GeneratedTestCase] = []
+    failed_endpoints: list[str] = []
+    total = len(endpoints)
+
+    for i, endpoint in enumerate(endpoints, 1):
+        logger.info(
+            "Processing endpoint %d/%d: %s %s",
+            i, total,
+            endpoint.method.value.upper(),
+            endpoint.path,
+        )
+        prompt = prompt_prep.prepare(endpoint)
+        test_case = await _generate_with_retries(
+            endpoint, prompt, job, index=i, total=total
+        )
+        if test_case is not None:
+            generated_cases.append(test_case)
+        else:
+            failed_endpoints.append(
+                f"{endpoint.method.value.upper()} {endpoint.path}"
+            )
+
+        # Cooldown between LLM calls to avoid rate-limiting
+        if i < total:
+            logger.info(
+                "Waiting 5 s before processing next endpoint (%d/%d done)…", i, total
+            )
+            await asyncio.sleep(5)
+
+    if not generated_cases:
+        await job.finish_error(
+            "All endpoints failed LLM generation. "
+            f"Failed: {', '.join(failed_endpoints)}",
+            step=PipelineStep.LLM_LOOP,
+        )
+        return
+
+    if failed_endpoints:
+        logger.warning(
+            "%d endpoint(s) skipped due to LLM failures: %s",
+            len(failed_endpoints),
+            ", ".join(failed_endpoints),
+        )
+
+    await job.push(
+        StatusEvent.step_done(
+            PipelineStep.LLM_LOOP,
+            f"Generated test cases for {len(generated_cases)}/{total} endpoint(s)"
+            + (
+                f" ({len(failed_endpoints)} skipped)."
+                if failed_endpoints
+                else "."
+            ),
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # Step 7 — Build Postman collection
+    # ------------------------------------------------------------------
+    await job.push(StatusEvent.step_started(PipelineStep.BUILD_COLLECTION, "Assembling Postman collection…"))
+    collection_name = spec.get("info", {}).get("title", "Untitled API") + " Tests"
+    try:
+        collection = collection_builder.build(
+            collection_name=collection_name,
+            test_cases=generated_cases,
+            environment=environment,
+        )
+    except Exception as exc:
+        await job.finish_error(
+            f"Failed to build Postman collection: {exc}",
+            step=PipelineStep.BUILD_COLLECTION,
+        )
+        return
+    await job.push(StatusEvent.step_done(PipelineStep.BUILD_COLLECTION, "Postman collection assembled."))
+
+    # ------------------------------------------------------------------
+    # Step 8 — Package ZIP
+    # ------------------------------------------------------------------
+    await job.push(StatusEvent.step_started(PipelineStep.PACKAGE, "Packaging ZIP archive…"))
+    try:
+        zip_buffer = downloader.package_zip_bytes(
+            collection=collection,
+            environment=environment,
+            base_name=collection_name,
+        )
+        zip_bytes = zip_buffer.read()
+    except Exception as exc:
+        await job.finish_error(
+            f"Failed to package ZIP: {exc}",
+            step=PipelineStep.PACKAGE,
+        )
+        return
+
+    zip_filename = f"{slugify(collection_name)}.zip"
+    await job.push(StatusEvent.step_done(PipelineStep.PACKAGE, "ZIP archive ready."))
+
+    # ------------------------------------------------------------------
+    # Done — store result and signal completion
+    # ------------------------------------------------------------------
+    await job.finish_ok(zip_bytes, zip_filename, job_id)
+    logger.info("Job %s completed successfully.", job_id)
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+
 @router.post(
     "/generate-tests",
-    summary="Generate Postman test collection from an OpenAPI 3.x spec",
+    summary="Start Postman test-collection generation",
     description=(
         "Upload an OpenAPI 3.x specification file (JSON or YAML). "
-        "The service validates it, parses endpoints, generates test scripts "
-        "via an LLM, and returns a downloadable ZIP archive containing "
-        "the Postman Collection and Environment JSON files."
+        "The service starts the generation pipeline in the background and "
+        "immediately returns a ``job_id``. "
+        "Poll ``GET /generate-tests/{job_id}/status`` with an SSE client "
+        "to receive real-time progress events, then download the result "
+        "from ``GET /generate-tests/{job_id}/download`` once the "
+        "``complete`` event arrives."
     ),
+    status_code=status.HTTP_202_ACCEPTED,
     responses={
-        200: {
-            "content": {"application/zip": {}},
-            "description": (
-                "A ZIP archive containing "
-                "`<name>.postman_collection.json` and "
-                "`<name>.postman_environment.json`."
-            ),
-        },
+        202: {
+            "description": "Job accepted; pipeline running in the background.",
+            "content": {
+                "application/json": {
+                    "example": {"job_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6"}
+                }
+            },
+        }
     },
 )
 async def generate_tests(
@@ -154,146 +369,109 @@ async def generate_tests(
         ...,
         description="An OpenAPI 3.x specification file (.json or .yaml/.yml).",
     ),
-) -> StreamingResponse:
-    """
-    Full pipeline:
-    1. Read & deserialise uploaded file.
-    2. Validate the spec structure.
-    3. Parse into internal endpoint representations.
-    4. Sort endpoints for logical test ordering.
-    5. Build environment variables.
-    6. For each endpoint: prepare prompt → call LLM → validate output (with retry).
-    7. Assemble Postman Collection.
-    8. Package Collection + Environment into a ZIP and stream back.
-    """
+) -> dict[str, str]:
+    """Accept the file upload, create a job, and launch the pipeline."""
+    spec_bytes = await file.read()
+    job_id, _state = create_job()
+    asyncio.create_task(_run_pipeline(job_id, spec_bytes))
+    logger.info("Job %s created for file '%s'.", job_id, file.filename)
+    return {"job_id": job_id}
 
-    # 1. Read & deserialise
-    content = await file.read()
+
+@router.get(
+    "/generate-tests/{job_id}/status",
+    summary="Stream real-time pipeline status via Server-Sent Events",
+    description=(
+        "Connect with an SSE-capable client (``EventSource`` in browsers, "
+        "``curl -N``, etc.). "
+        "The server pushes one JSON event per ``data:`` line until a "
+        "terminal event (``complete`` or ``fatal_error``) is received. "
+        "Each payload matches the ``StatusEvent`` schema."
+    ),
+    responses={
+        200: {
+            "content": {"text/event-stream": {}},
+            "description": "Continuous stream of StatusEvent JSON objects.",
+        },
+        404: {"description": "Job not found."},
+    },
+)
+async def stream_status(job_id: str) -> StreamingResponse:
+    """Open an SSE stream for *job_id* and forward events until the job ends."""
     try:
-        spec = yaml.safe_load(content)
-    except yaml.YAMLError as exc:
+        job = get_job(job_id)
+    except KeyError:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to parse uploaded file as JSON/YAML: {exc}",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Job '{job_id}' not found.",
         )
 
-    if not isinstance(spec, dict):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Uploaded file did not deserialise to a JSON object.",
-        )
-
-    # 2. Validate
-    try:
-        validator.validate(spec)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"OpenAPI validation failed: {exc}",
-        )
-
-    # 3. Parse
-    try:
-        endpoints = parser.parse(spec)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to parse OpenAPI spec: {exc}",
-        )
-
-    if not endpoints:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="No valid endpoints found in the uploaded spec.",
-        )
-
-    # 4. Sort
-    endpoints = sorter.sort(endpoints)
-
-    # 5. Environment
-    environment = env_builder.build(spec, endpoints)
-
-    # 5-6. LLM loop through endpoints with retry
-    generated_cases: list[GeneratedTestCase] = []
-
-    failed_endpoints: list[str] = []
-
-    for i, endpoint in enumerate(endpoints, 1):
-        logger.info(
-            "Processing endpoint %d/%d: %s %s",
-            i,
-            len(endpoints),
-            endpoint.method.value.upper(),
-            endpoint.path,
-        )
-        prompt = prompt_prep.prepare(endpoint)
-        try:
-            test_case = await _generate_with_retries(endpoint, prompt)
-            generated_cases.append(test_case)
-        except HTTPException as exc:
-            endpoint_label = f"{endpoint.method.value.upper()} {endpoint.path}"
-            failed_endpoints.append(endpoint_label)
-            logger.warning(
-                "Skipping endpoint %s after all retries exhausted: %s",
-                endpoint_label,
-                exc.detail,
-            )
-
-        # Cooldown between LLM calls to avoid rate-limiting
-        if i < len(endpoints):
-            logger.info(
-                "Waiting 5 s before processing next endpoint (%d/%d done)…",
-                i,
-                len(endpoints),
-            )
-            await asyncio.sleep(5)
-
-    if not generated_cases:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=(
-                "All endpoints failed LLM generation. "
-                f"Failed: {', '.join(failed_endpoints)}"
-            ),
-        )
-
-    if failed_endpoints:
-        logger.warning(
-            "%d endpoint(s) were skipped due to LLM failures: %s",
-            len(failed_endpoints),
-            ", ".join(failed_endpoints),
-        )
-
-    logger.info(
-        "Generated test scripts for %d/%d endpoints (%d skipped).",
-        len(generated_cases),
-        len(endpoints),
-        len(failed_endpoints),
-    )
-
-    # 7. Build collection
-    collection_name = (
-        spec.get("info", {}).get("title", "Untitled API") + " Tests"
-    )
-    collection = collection_builder.build(
-        collection_name=collection_name,
-        test_cases=generated_cases,
-        environment=environment,
-    )
-
-    # 8. Package & stream ZIP
-    zip_buffer = downloader.package_zip_bytes(
-        collection=collection,
-        environment=environment,
-        base_name=collection_name,
-    )
-
-    zip_filename = f"{slugify(collection_name)}.zip"
+    async def event_generator():
+        while True:
+            item = await job.queue.get()
+            if job.is_sentinel(item):
+                # Signal the browser that the stream is done
+                yield "event: close\ndata: {}\n\n"
+                break
+            yield _sse_line(item)
 
     return StreamingResponse(
-        zip_buffer,
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            # Prevent proxies / CDNs from buffering the stream
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@router.get(
+    "/generate-tests/{job_id}/download",
+    summary="Download the generated Postman ZIP archive",
+    description=(
+        "Call this endpoint **after** receiving a ``complete`` event on the "
+        "status stream. Returns the ZIP archive containing the Postman "
+        "Collection and Environment JSON files."
+    ),
+    responses={
+        200: {
+            "content": {"application/zip": {}},
+            "description": "ZIP archive with Postman Collection + Environment.",
+        },
+        404: {"description": "Job not found."},
+        409: {"description": "Job is not yet complete or has failed."},
+    },
+)
+async def download_result(job_id: str) -> StreamingResponse:
+    """Stream the finished ZIP for *job_id*."""
+    try:
+        job = get_job(job_id)
+    except KeyError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Job '{job_id}' not found.",
+        )
+
+    if job.status == JobStatus.FAILED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Job '{job_id}' failed: {job.error}",
+        )
+
+    if job.status != JobStatus.COMPLETE or job.zip_bytes is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Job '{job_id}' is not yet complete (status: {job.status}).",
+        )
+
+    import io
+
+    return StreamingResponse(
+        io.BytesIO(job.zip_bytes),
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{zip_filename}"',
+            "Content-Disposition": f'attachment; filename="{job.zip_filename}"',
         },
     )
