@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 
+import httpx
 import yaml
 from fastapi import APIRouter, HTTPException, UploadFile, File, status
 from fastapi.responses import StreamingResponse
@@ -15,6 +16,7 @@ from models.job import (
     PipelineStep,
     StatusEvent,
 )
+from models.requests import GenerateFromUrlRequest
 from services.job_store import create_job, get_job
 from services.openapi_validator import OpenAPIValidator
 from services.openapi_parser import OpenAPIParser
@@ -138,19 +140,39 @@ async def _generate_with_retries(
     return None
 
 
-async def _run_pipeline(job_id: str, spec_bytes: bytes) -> None:
+async def _run_pipeline(
+    job_id: str,
+    spec_bytes: bytes,
+    *,
+    source_label: str = "uploaded file",
+) -> None:
     """
     Background task: runs the full generation pipeline and pushes SSE events
     into the job's queue.  Never raises — all errors are emitted as
     ``fatal_error`` events.
+
+    Parameters
+    ----------
+    job_id : str
+        Identifier of the job created by the caller.
+    spec_bytes : bytes
+        Raw bytes of the OpenAPI specification (JSON or YAML).
+    source_label : str
+        Human-readable description of the spec origin used in SSE messages
+        (e.g. ``"uploaded file"`` or ``"URL"``).  Defaults to ``"uploaded file"``.
     """
     job = get_job(job_id)
     job.status = JobStatus.RUNNING
 
     # ------------------------------------------------------------------
-    # Step 1 — Parse uploaded file (JSON, YAML, or YML)
+    # Step 1 — Parse spec bytes (JSON, YAML, or YML)
     # ------------------------------------------------------------------
-    await job.push(StatusEvent.step_started(PipelineStep.PARSE_FILE, "Parsing uploaded file…"))
+    await job.push(
+        StatusEvent.step_started(
+            PipelineStep.PARSE_FILE,
+            f"Parsing {source_label}…",
+        )
+    )
     spec = None
     try:
         # Attempt parsing as JSON first
@@ -161,24 +183,24 @@ async def _run_pipeline(job_id: str, spec_bytes: bytes) -> None:
             spec = yaml.safe_load(spec_bytes)
         except yaml.YAMLError as exc:
             await job.finish_error(
-                f"Failed to parse uploaded file as JSON, YAML, or YML: {exc}",
+                f"Failed to parse {source_label} as JSON, YAML, or YML: {exc}",
                 step=PipelineStep.PARSE_FILE,
             )
             return
     except Exception as exc:
         await job.finish_error(
-            f"Failed to parse uploaded file: {exc}",
+            f"Failed to parse {source_label}: {exc}",
             step=PipelineStep.PARSE_FILE,
         )
         return
 
     if not isinstance(spec, dict):
         await job.finish_error(
-            "Uploaded file did not deserialise to a valid JSON or YAML/YML object dictionary.",
+            f"{source_label.capitalize()} did not deserialise to a valid JSON or YAML/YML object dictionary.",
             step=PipelineStep.PARSE_FILE,
         )
         return
-    await job.push(StatusEvent.step_done(PipelineStep.PARSE_FILE, "File parsed successfully."))
+    await job.push(StatusEvent.step_done(PipelineStep.PARSE_FILE, f"{source_label.capitalize()} parsed successfully."))
 
     # ------------------------------------------------------------------
     # Step 2 — Validate OpenAPI spec
@@ -354,7 +376,7 @@ async def _run_pipeline(job_id: str, spec_bytes: bytes) -> None:
 
 @router.post(
     "/generate-tests",
-    summary="Start Postman test-collection generation",
+    summary="Start Postman test-collection generation (file upload)",
     description=(
         "Upload an OpenAPI 3.x specification file (JSON or YAML). "
         "The service starts the generation pipeline in the background and "
@@ -362,7 +384,9 @@ async def _run_pipeline(job_id: str, spec_bytes: bytes) -> None:
         "Poll ``GET /generate-tests/{job_id}/status`` with an SSE client "
         "to receive real-time progress events, then download the result "
         "from ``GET /generate-tests/{job_id}/download`` once the "
-        "``complete`` event arrives."
+        "``complete`` event arrives. "
+        "Alternatively, use ``POST /generate-tests/from-url`` to supply a "
+        "URL instead of uploading a file."
     ),
     status_code=status.HTTP_202_ACCEPTED,
     responses={
@@ -385,8 +409,81 @@ async def generate_tests(
     """Accept the file upload, create a job, and launch the pipeline."""
     spec_bytes = await file.read()
     job_id, _state = create_job()
-    asyncio.create_task(_run_pipeline(job_id, spec_bytes))
+    asyncio.create_task(_run_pipeline(job_id, spec_bytes, source_label="uploaded file"))
     logger.info("Job %s created for file '%s'.", job_id, file.filename)
+    return {"job_id": job_id}
+
+
+@router.post(
+    "/generate-tests/from-url",
+    summary="Start Postman test-collection generation (URL)",
+    description=(
+        "Provide a publicly accessible URL pointing to an OpenAPI 3.x "
+        "specification (JSON or YAML). "
+        "The service fetches the spec, starts the generation pipeline in "
+        "the background, and immediately returns a ``job_id``. "
+        "Poll ``GET /generate-tests/{job_id}/status`` with an SSE client "
+        "to receive real-time progress events, then download the result "
+        "from ``GET /generate-tests/{job_id}/download`` once the "
+        "``complete`` event arrives."
+    ),
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        202: {
+            "description": "Job accepted; pipeline running in the background.",
+            "content": {
+                "application/json": {
+                    "example": {"job_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6"}
+                }
+            },
+        },
+        400: {"description": "The URL is invalid or the request scheme is not HTTP/HTTPS."},
+        422: {"description": "Request body validation failed."},
+        502: {"description": "Failed to fetch the spec from the remote URL."},
+    },
+)
+async def generate_tests_from_url(
+    body: GenerateFromUrlRequest,
+) -> dict[str, str]:
+    """
+    Fetch an OpenAPI spec from a remote URL, create a job, and launch the
+    generation pipeline.
+    """
+    url = str(body.url)
+
+    # Validate scheme up-front so we can return a clean 400 immediately
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only http:// and https:// URLs are supported.",
+        )
+
+    # Fetch the spec synchronously before creating the job so we can surface
+    # network errors as proper HTTP responses rather than SSE fatal events.
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+        spec_bytes = response.content
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                f"Remote server returned HTTP {exc.response.status_code} "
+                f"when fetching '{url}'."
+            ),
+        ) from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to fetch spec from '{url}': {exc}",
+        ) from exc
+
+    job_id, _state = create_job()
+    asyncio.create_task(
+        _run_pipeline(job_id, spec_bytes, source_label=f"spec from URL ({url})")
+    )
+    logger.info("Job %s created for URL '%s'.", job_id, url)
     return {"job_id": job_id}
 
 

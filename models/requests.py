@@ -4,7 +4,7 @@ Request / response models for the /generate-tests endpoint.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import AnyHttpUrl, BaseModel, Field
 
 
 class OpenAPIUploadResponse(BaseModel):
@@ -27,4 +27,18 @@ class OpenAPIUploadResponse(BaseModel):
     download_url: str = Field(
         ...,
         description="Relative URL to download the generated collection JSON.",
+    )
+
+
+class GenerateFromUrlRequest(BaseModel):
+    """Request body for the ``POST /generate-tests/from-url`` endpoint."""
+
+    url: AnyHttpUrl = Field(
+        ...,
+        description=(
+            "Publicly accessible URL of an OpenAPI 3.x specification file. "
+            "Supported formats: JSON, YAML, or YML. "
+            "Must use the http or https scheme."
+        ),
+        examples=["https://petstore3.swagger.io/api/v3/openapi.json"],
     )
