@@ -148,21 +148,33 @@ async def _run_pipeline(job_id: str, spec_bytes: bytes) -> None:
     job.status = JobStatus.RUNNING
 
     # ------------------------------------------------------------------
-    # Step 1 — Parse uploaded file
+    # Step 1 — Parse uploaded file (JSON, YAML, or YML)
     # ------------------------------------------------------------------
     await job.push(StatusEvent.step_started(PipelineStep.PARSE_FILE, "Parsing uploaded file…"))
+    spec = None
     try:
-        spec = yaml.safe_load(spec_bytes)
-    except yaml.YAMLError as exc:
+        # Attempt parsing as JSON first
+        spec = json.loads(spec_bytes)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # Fallback to YAML / YML parsing
+        try:
+            spec = yaml.safe_load(spec_bytes)
+        except yaml.YAMLError as exc:
+            await job.finish_error(
+                f"Failed to parse uploaded file as JSON, YAML, or YML: {exc}",
+                step=PipelineStep.PARSE_FILE,
+            )
+            return
+    except Exception as exc:
         await job.finish_error(
-            f"Failed to parse uploaded file as JSON/YAML: {exc}",
+            f"Failed to parse uploaded file: {exc}",
             step=PipelineStep.PARSE_FILE,
         )
         return
 
     if not isinstance(spec, dict):
         await job.finish_error(
-            "Uploaded file did not deserialise to a JSON object.",
+            "Uploaded file did not deserialise to a valid JSON or YAML/YML object dictionary.",
             step=PipelineStep.PARSE_FILE,
         )
         return
