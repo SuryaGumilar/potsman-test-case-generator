@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, UploadFile, File, status
 from fastapi.responses import StreamingResponse
 from urllib.parse import urlparse
 
-from app import limiter
+from limiter import limiter
 
 from models.llm import GeneratedTestCase
 from models.job import (
