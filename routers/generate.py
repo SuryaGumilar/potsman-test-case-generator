@@ -6,9 +6,11 @@ import logging
 
 import httpx
 import yaml
-from fastapi import APIRouter, HTTPException, UploadFile, File, status
+from fastapi import APIRouter, HTTPException, Request, UploadFile, File, status
 from fastapi.responses import StreamingResponse
 from urllib.parse import urlparse
+
+from app import limiter
 
 from models.llm import GeneratedTestCase
 from models.job import (
@@ -401,7 +403,9 @@ async def _run_pipeline(
         }
     },
 )
+@limiter.limit("2/minute")
 async def generate_tests(
+    request: Request,
     file: UploadFile = File(
         ...,
         description="An OpenAPI 3.x specification file (.json or .yaml/.yml).",
@@ -443,7 +447,9 @@ async def generate_tests(
         502: {"description": "Failed to fetch the spec from the remote URL."},
     },
 )
+@limiter.limit("2/minute")
 async def generate_tests_from_url(
+    request: Request,
     body: GenerateFromUrlRequest,
 ) -> dict[str, str]:
     """
