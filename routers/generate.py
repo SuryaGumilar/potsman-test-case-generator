@@ -42,12 +42,10 @@ router = APIRouter(tags=["Generation"])
 MAX_LLM_RETRIES = 3
 
 # Maximum allowed size for an OpenAPI spec (file upload or remote URL fetch)
-MAX_SPEC_SIZE = 5 * 1024 * 1024  # 5 MB
+MAX_SPEC_SIZE = 1 * 1024 * 1024  # 1 MB
 
-# ---------------------------------------------------------------------------
+
 # SSRF protection
-# ---------------------------------------------------------------------------
-
 # Networks that must never be reached from this service
 _BLOCKED_NETWORKS: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [
     # IPv4
@@ -142,11 +140,7 @@ collection_builder = CollectionBuilder()
 downloader = Downloader()
 
 
-# ---------------------------------------------------------------------------
 # Internal helpers
-# ---------------------------------------------------------------------------
-
-
 def _sse_line(event: StatusEvent) -> str:
     """Serialise a StatusEvent as a single SSE data line (with trailing newlines)."""
     payload = event.model_dump_json(exclude_none=True)
@@ -258,9 +252,7 @@ async def _run_pipeline(
     job = get_job(job_id)
     job.status = JobStatus.RUNNING
 
-    # ------------------------------------------------------------------
     # Step 1 — Parse spec bytes (JSON, YAML, or YML)
-    # ------------------------------------------------------------------
     await job.push(
         StatusEvent.step_started(
             PipelineStep.PARSE_FILE,
@@ -296,9 +288,7 @@ async def _run_pipeline(
         return
     await job.push(StatusEvent.step_done(PipelineStep.PARSE_FILE, f"{source_label.capitalize()} parsed successfully."))
 
-    # ------------------------------------------------------------------
     # Step 2 — Validate OpenAPI spec
-    # ------------------------------------------------------------------
     await job.push(StatusEvent.step_started(PipelineStep.VALIDATE, "Validating OpenAPI spec…"))
     try:
         validator.validate(spec)
@@ -310,9 +300,7 @@ async def _run_pipeline(
         return
     await job.push(StatusEvent.step_done(PipelineStep.VALIDATE, "OpenAPI spec is valid."))
 
-    # ------------------------------------------------------------------
     # Step 3 — Parse spec into endpoint models
-    # ------------------------------------------------------------------
     await job.push(StatusEvent.step_started(PipelineStep.PARSE_SPEC, "Extracting endpoints…"))
     try:
         endpoints = parser.parse(spec)
@@ -336,23 +324,17 @@ async def _run_pipeline(
         )
     )
 
-    # ------------------------------------------------------------------
     # Step 4 — Sort endpoints
-    # ------------------------------------------------------------------
     await job.push(StatusEvent.step_started(PipelineStep.SORT, "Sorting endpoints…"))
     endpoints = sorter.sort(endpoints)
     await job.push(StatusEvent.step_done(PipelineStep.SORT, "Endpoints sorted."))
 
-    # ------------------------------------------------------------------
     # Step 5 — Build environment
-    # ------------------------------------------------------------------
     await job.push(StatusEvent.step_started(PipelineStep.ENVIRONMENT, "Building environment variables…"))
     environment = env_builder.build(spec, endpoints)
     await job.push(StatusEvent.step_done(PipelineStep.ENVIRONMENT, "Environment built."))
 
-    # ------------------------------------------------------------------
     # Step 6 — LLM loop
-    # ------------------------------------------------------------------
     await job.push(
         StatusEvent.step_started(
             PipelineStep.LLM_LOOP,
@@ -416,9 +398,7 @@ async def _run_pipeline(
         )
     )
 
-    # ------------------------------------------------------------------
     # Step 7 — Build Postman collection
-    # ------------------------------------------------------------------
     await job.push(StatusEvent.step_started(PipelineStep.BUILD_COLLECTION, "Assembling Postman collection…"))
     collection_name = spec.get("info", {}).get("title", "Untitled API") + " Tests"
     try:
@@ -435,9 +415,7 @@ async def _run_pipeline(
         return
     await job.push(StatusEvent.step_done(PipelineStep.BUILD_COLLECTION, "Postman collection assembled."))
 
-    # ------------------------------------------------------------------
     # Step 8 — Package ZIP
-    # ------------------------------------------------------------------
     await job.push(StatusEvent.step_started(PipelineStep.PACKAGE, "Packaging ZIP archive…"))
     try:
         zip_buffer = downloader.package_zip_bytes(
@@ -456,18 +434,12 @@ async def _run_pipeline(
     zip_filename = f"{slugify(collection_name)}.zip"
     await job.push(StatusEvent.step_done(PipelineStep.PACKAGE, "ZIP archive ready."))
 
-    # ------------------------------------------------------------------
     # Done — store result and signal completion
-    # ------------------------------------------------------------------
     await job.finish_ok(zip_bytes, zip_filename, job_id)
     logger.info("Job %s completed successfully.", job_id)
 
 
-# ---------------------------------------------------------------------------
 # Endpoints
-# ---------------------------------------------------------------------------
-
-
 @router.post(
     "/generate-tests",
     summary="Start Postman test-collection generation (file upload)",
@@ -579,21 +551,14 @@ async def generate_tests_from_url(
             detail="Only .json, .yaml, and .yml OpenAPI files are supported.",
         )
 
-    # ------------------------------------------------------------------
-    # SSRF guard — resolve hostname and block private/reserved IPs.
-    # Must run before any HTTP connection is opened so that DNS rebinding
-    # cannot sneak a private address past the scheme / path checks above.
-    # ------------------------------------------------------------------
     _assert_public_host(parsed_url.hostname or "")
 
-    # Fetch the spec synchronously before creating the job so we can surface
-    # network errors as proper HTTP responses rather than SSE fatal events.
     try:
         async with httpx.AsyncClient(
-            follow_redirects=False,   # ← redirects handled manually so we
-            timeout=30.0,             #   can re-run the SSRF check on each hop
+            follow_redirects=False,
+            timeout=30.0,
         ) as client:
-            # --- Pre-flight: reject oversized responses before reading the body ---
+            # Reject oversized responses before reading the body
             head_response = await client.head(url)
             content_length = head_response.headers.get("content-length")
             if content_length and int(content_length) > MAX_SPEC_SIZE:
@@ -623,7 +588,7 @@ async def generate_tests_from_url(
 
         spec_bytes = response.content
 
-        # --- Post-read guard for servers that omit Content-Length ---
+        # Post-read guard for servers that omit Content-Length
         if len(spec_bytes) > MAX_SPEC_SIZE:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -634,7 +599,7 @@ async def generate_tests_from_url(
             )
 
     except HTTPException:
-        raise  # propagate our own 413s unchanged
+        raise
     except httpx.HTTPStatusError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

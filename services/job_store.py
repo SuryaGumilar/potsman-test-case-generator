@@ -1,11 +1,6 @@
 """
 In-process job store.
-
 Maps ``job_id`` (UUID str) → ``JobState``.
-
-This implementation uses a plain Python dict + asyncio.Queue and therefore
-only works correctly in a single-worker deployment. It is intentionally kept
-simple; swap for a Redis-backed store when multi-worker support is required.
 """
 
 from __future__ import annotations
@@ -18,17 +13,7 @@ from models.job import JobState, JobStatus
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Module-level store (singleton pattern via module import)
-# ---------------------------------------------------------------------------
-
 _jobs: dict[str, JobState] = {}
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
-
 
 def create_job() -> tuple[str, JobState]:
     """

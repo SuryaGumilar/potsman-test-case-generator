@@ -16,11 +16,6 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
-# ---------------------------------------------------------------------------
-# Enumerations
-# ---------------------------------------------------------------------------
-
-
 class EventType(str, Enum):
     """Every distinct event type the pipeline can emit."""
 
@@ -60,12 +55,7 @@ class JobStatus(str, Enum):
     COMPLETE = "complete"
     FAILED = "failed"
 
-
-# ---------------------------------------------------------------------------
 # SSE event envelope
-# ---------------------------------------------------------------------------
-
-
 class Progress(BaseModel):
     """Optional progress counter attached to LLM-loop events."""
 
@@ -106,10 +96,7 @@ class StatusEvent(BaseModel):
         description="ISO-8601 UTC timestamp of when this event was emitted.",
     )
 
-    # ------------------------------------------------------------------
     # Convenience factory methods
-    # ------------------------------------------------------------------
-
     @classmethod
     def step_started(cls, step: PipelineStep, detail: str | None = None) -> "StatusEvent":
         return cls(event=EventType.STEP_STARTED, step=step, detail=detail)
@@ -196,11 +183,7 @@ class StatusEvent(BaseModel):
             download_url=f"/api/v1/generate-tests/{job_id}/download",
         )
 
-
-# ---------------------------------------------------------------------------
 # In-process job state
-# ---------------------------------------------------------------------------
-
 _SENTINEL = object()  # placed in the queue to signal stream end
 
 
@@ -223,10 +206,7 @@ class JobState:
         # Written on failure.
         self.error: str | None = None
 
-    # ------------------------------------------------------------------
     # Helpers called by the pipeline background task
-    # ------------------------------------------------------------------
-
     async def push(self, event: StatusEvent) -> None:
         """Enqueue an event for the SSE consumer."""
         await self.queue.put(event)
@@ -246,9 +226,6 @@ class JobState:
         await self.push(StatusEvent.fatal_error(detail, step=step))
         await self.queue.put(_SENTINEL)
 
-    # ------------------------------------------------------------------
     # Helper called by the SSE consumer
-    # ------------------------------------------------------------------
-
     def is_sentinel(self, item: object) -> bool:
         return item is _SENTINEL
