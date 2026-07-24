@@ -39,6 +39,9 @@ router = APIRouter(tags=["Generation"])
 # Maximum number of LLM retries per endpoint when validation fails
 MAX_LLM_RETRIES = 3
 
+# Maximum allowed size for an OpenAPI spec (file upload or remote URL fetch)
+MAX_SPEC_SIZE = 1 * 1024 * 1024  # 1 MB
+
 # Service singletons (swap for DI container when the app grows)
 validator = OpenAPIValidator()
 parser = OpenAPIParser()
@@ -413,6 +416,16 @@ async def generate_tests(
 ) -> dict[str, str]:
     """Accept the file upload, create a job, and launch the pipeline."""
     spec_bytes = await file.read()
+
+    if len(spec_bytes) > MAX_SPEC_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=(
+                f"Uploaded file exceeds the {MAX_SPEC_SIZE // (1024 * 1024)} MB limit "
+                f"(received {len(spec_bytes):,} bytes)."
+            ),
+        )
+
     job_id, _state = create_job()
     asyncio.create_task(_run_pipeline(job_id, spec_bytes, source_label="uploaded file"))
     logger.info("Job %s created for file '%s'.", job_id, file.filename)
@@ -476,10 +489,36 @@ async def generate_tests_from_url(
     # Fetch the spec synchronously before creating the job so we can surface
     # network errors as proper HTTP responses rather than SSE fatal events.
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, max_redirects=3) as client:
+            # --- Pre-flight: reject oversized responses before reading the body ---
+            head_response = await client.head(url)
+            content_length = head_response.headers.get("content-length")
+            if content_length and int(content_length) > MAX_SPEC_SIZE:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=(
+                        f"Remote spec exceeds the {MAX_SPEC_SIZE // (1024 * 1024)} MB limit "
+                        f"(Content-Length: {int(content_length):,} bytes)."
+                    ),
+                )
+
             response = await client.get(url)
             response.raise_for_status()
+
         spec_bytes = response.content
+
+        # --- Post-read guard for servers that omit Content-Length ---
+        if len(spec_bytes) > MAX_SPEC_SIZE:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=(
+                    f"Remote spec exceeds the {MAX_SPEC_SIZE // (1024 * 1024)} MB limit "
+                    f"(received {len(spec_bytes):,} bytes)."
+                ),
+            )
+
+    except HTTPException:
+        raise  # propagate our own 413s unchanged
     except httpx.HTTPStatusError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
