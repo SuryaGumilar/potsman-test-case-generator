@@ -17,10 +17,12 @@ from models.auth import ResolvedAuthScheme
 
 # Positive test
 class PositiveTest(BaseModel):
-    payload: dict[str, Any] = Field(
+    payload: dict[str, Any] | list[Any] = Field(
         default_factory=dict,
         description=(
             "A concrete, valid JSON request body for the endpoint. "
+            "May be a JSON object (dict) or a JSON array (list) depending on "
+            "the endpoint's request body schema. "
             "For endpoints without a body (GET, DELETE, etc.) this is empty."
         ),
     )
@@ -53,11 +55,11 @@ class NegativeTestScenario(BaseModel):
         ...,
         description="One sentence explaining what makes this input invalid.",
     )
-    payload: dict[str, Any] | None = Field(
+    payload: dict[str, Any] | list[Any] | None = Field(
         default=None,
         description=(
-            "The bad-input request body dict, or null for endpoints with no "
-            "body or when only parameters are mutated."
+            "The bad-input request body (object or array), or null for "
+            "endpoints with no body or when only parameters are mutated."
         ),
     )
     path_params: dict[str, Any] | None = Field(

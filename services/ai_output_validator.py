@@ -130,9 +130,9 @@ class AIOutputValidator:
                 f"'positive_test.post_request_script' must be a string, "
                 f"got {type(pt.post_request_script).__name__}."
             )
-        if not isinstance(pt.payload, dict):
+        if not isinstance(pt.payload, (dict, list)):
             result.errors.append(
-                f"'positive_test.payload' must be a dict, "
+                f"'positive_test.payload' must be a dict or list, "
                 f"got {type(pt.payload).__name__}."
             )
 

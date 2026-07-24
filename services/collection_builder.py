@@ -403,7 +403,7 @@ class CollectionBuilder:
         method: str,
         path: str,
         base_url: str,
-        body_override: dict[str, Any] | None = None,
+        body_override: dict[str, Any] | list[Any] | None = None,
         auth_schemes: list[ResolvedAuthScheme] | None = None,
     ) -> dict[str, Any]:
         """

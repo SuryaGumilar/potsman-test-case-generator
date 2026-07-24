@@ -68,10 +68,12 @@ _OUTPUT_SCHEMA: dict[str, Any] = {
             "description": "The happy-path (valid-input) test case.",
             "properties": {
                 "payload": {
-                    "type": "object",
+                    "type": ["object", "array"],
                     "description": (
                         "A concrete, valid JSON request body. "
-                        "Empty object {} for endpoints with no body (GET, DELETE, etc.)."
+                        "Use a JSON object {} for object-body endpoints, "
+                        "a JSON array [] for endpoints whose body schema is an array, "
+                        "or an empty object {} for endpoints with no body (GET, DELETE, etc.)."
                     ),
                 },
                 "pre_request_script": {
@@ -268,7 +270,9 @@ class PromptPreparation:
             "### 1. positive_test\n"
             "The happy-path (all-valid-inputs) test case.  It must contain:\n"
             "- `payload` — a concrete, valid JSON request body. Use `{}` for "
-            "  endpoints with no body (GET, DELETE, etc.).\n"
+            "  endpoints with no body (GET, DELETE, etc.). Use a JSON **array** "
+            "  `[]` when the endpoint's request body schema is an array "
+            "  (e.g. `POST /users/batch` that accepts a list of user objects).\n"
             "- `pre_request_script` — JavaScript run BEFORE the request is sent.\n"
             "  * Set up dynamic variables with `pm.environment.set(...)`.\n"
             "  * Path variables (e.g. `{{user_id}}`) are already stored in the\n"
