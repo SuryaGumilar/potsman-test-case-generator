@@ -8,6 +8,7 @@ import httpx
 import yaml
 from fastapi import APIRouter, HTTPException, UploadFile, File, status
 from fastapi.responses import StreamingResponse
+from urllib.parse import urlparse
 
 from models.llm import GeneratedTestCase
 from models.job import (
@@ -451,11 +452,19 @@ async def generate_tests_from_url(
     """
     url = str(body.url)
 
+    parsed_url = urlparse(url)
+
     # Validate scheme up-front so we can return a clean 400 immediately
-    if not url.startswith(("http://", "https://")):
+    if parsed_url.scheme not in ("http", "https"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only http:// and https:// URLs are supported.",
+        )
+
+    if not parsed_url.path.lower().endswith((".json", ".yaml", ".yml")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only .json, .yaml, and .yml OpenAPI files are supported.",
         )
 
     # Fetch the spec synchronously before creating the job so we can surface
