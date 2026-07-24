@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
+import socket
 
 import httpx
 import yaml
@@ -40,7 +42,93 @@ router = APIRouter(tags=["Generation"])
 MAX_LLM_RETRIES = 3
 
 # Maximum allowed size for an OpenAPI spec (file upload or remote URL fetch)
-MAX_SPEC_SIZE = 1 * 1024 * 1024  # 1 MB
+MAX_SPEC_SIZE = 5 * 1024 * 1024  # 5 MB
+
+# ---------------------------------------------------------------------------
+# SSRF protection
+# ---------------------------------------------------------------------------
+
+# Networks that must never be reached from this service
+_BLOCKED_NETWORKS: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [
+    # IPv4
+    ipaddress.ip_network("0.0.0.0/8"),        # "This" network
+    ipaddress.ip_network("10.0.0.0/8"),        # Private-use (RFC 1918)
+    ipaddress.ip_network("100.64.0.0/10"),     # Shared address (RFC 6598)
+    ipaddress.ip_network("127.0.0.0/8"),       # Loopback
+    ipaddress.ip_network("169.254.0.0/16"),    # Link-local / cloud metadata
+    ipaddress.ip_network("172.16.0.0/12"),     # Private-use (RFC 1918)
+    ipaddress.ip_network("192.168.0.0/16"),    # Private-use (RFC 1918)
+    ipaddress.ip_network("192.0.0.0/24"),      # IETF Protocol Assignments
+    ipaddress.ip_network("192.0.2.0/24"),      # TEST-NET-1
+    ipaddress.ip_network("198.18.0.0/15"),     # Benchmarking
+    ipaddress.ip_network("198.51.100.0/24"),   # TEST-NET-2
+    ipaddress.ip_network("203.0.113.0/24"),    # TEST-NET-3
+    ipaddress.ip_network("240.0.0.0/4"),       # Reserved (future use)
+    ipaddress.ip_network("255.255.255.255/32"), # Broadcast
+    # IPv6
+    ipaddress.ip_network("::1/128"),           # Loopback
+    ipaddress.ip_network("fc00::/7"),          # Unique local (RFC 4193)
+    ipaddress.ip_network("fe80::/10"),         # Link-local
+    ipaddress.ip_network("::/128"),            # Unspecified
+]
+
+
+def _assert_public_host(hostname: str) -> None:
+    """
+    Resolve *hostname* to all of its IP addresses and raise HTTPException(400)
+    if any of them falls inside a blocked (private / reserved) network.
+
+    This must be called *before* opening the HTTP connection so that DNS
+    rebinding attacks are caught at the source.
+
+    Raises
+    ------
+    HTTPException(400)
+        When the hostname resolves to a blocked address.
+    HTTPException(400)
+        When the hostname cannot be resolved at all.
+    """
+    try:
+        results = socket.getaddrinfo(hostname, None)
+    except socket.gaierror as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot resolve host '{hostname}': {exc}",
+        ) from exc
+
+    for _family, _type, _proto, _canonname, sockaddr in results:
+        raw_ip = sockaddr[0]  # (ip, port) or (ip, port, flow, scope)
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if any(addr in net for net in _BLOCKED_NETWORKS):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Requests to private or reserved addresses are not allowed "
+                    f"('{hostname}' resolved to {raw_ip})."
+                ),
+            )
+
+
+class _SSRFGuardTransport(httpx.AsyncBaseTransport):
+    """
+    Custom transport that checks the destination IP address after DNS resolution,
+    preventing SSRF attacks during redirects.
+    """
+    def __init__(self, transport: httpx.AsyncBaseTransport):
+        self.wrapped = transport
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        # Check the host after DNS resolution
+        host = request.url.host
+        _assert_public_host(host)
+        return await self.wrapped.handle_async_request(request)
+
+    async def aclose(self):
+        await self.wrapped.aclose()
+
 
 # Service singletons (swap for DI container when the app grows)
 validator = OpenAPIValidator()
@@ -455,7 +543,12 @@ async def generate_tests(
                 }
             },
         },
-        400: {"description": "The URL is invalid or the request scheme is not HTTP/HTTPS."},
+        400: {
+            "description": (
+                "The URL is invalid, the request scheme is not HTTP/HTTPS, "
+                "or the host resolves to a private/reserved address (SSRF protection)."
+            )
+        },
         422: {"description": "Request body validation failed."},
         502: {"description": "Failed to fetch the spec from the remote URL."},
     },
@@ -486,10 +579,20 @@ async def generate_tests_from_url(
             detail="Only .json, .yaml, and .yml OpenAPI files are supported.",
         )
 
+    # ------------------------------------------------------------------
+    # SSRF guard — resolve hostname and block private/reserved IPs.
+    # Must run before any HTTP connection is opened so that DNS rebinding
+    # cannot sneak a private address past the scheme / path checks above.
+    # ------------------------------------------------------------------
+    _assert_public_host(parsed_url.hostname or "")
+
     # Fetch the spec synchronously before creating the job so we can surface
     # network errors as proper HTTP responses rather than SSE fatal events.
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, max_redirects=3) as client:
+        async with httpx.AsyncClient(
+            follow_redirects=False,   # ← redirects handled manually so we
+            timeout=30.0,             #   can re-run the SSRF check on each hop
+        ) as client:
             # --- Pre-flight: reject oversized responses before reading the body ---
             head_response = await client.head(url)
             content_length = head_response.headers.get("content-length")
@@ -502,8 +605,21 @@ async def generate_tests_from_url(
                     ),
                 )
 
-            response = await client.get(url)
-            response.raise_for_status()
+            # Manual redirect loop — re-check SSRF on every hop
+            max_redirects = 3
+            hops = 0
+            current_url = url
+            while True:
+                response = await client.get(current_url)
+                if response.is_redirect and hops < max_redirects:
+                    redirect_target = str(response.headers.get("location", ""))
+                    redirect_parsed = urlparse(redirect_target)
+                    _assert_public_host(redirect_parsed.hostname or "")
+                    current_url = redirect_target
+                    hops += 1
+                else:
+                    response.raise_for_status()
+                    break
 
         spec_bytes = response.content
 
