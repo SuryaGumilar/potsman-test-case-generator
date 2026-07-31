@@ -39,7 +39,14 @@ class LLMClient(Protocol):
 class OpenAIClient:
     """
     Calls an OpenAI-compatible ``/chat/completions`` endpoint.
+
+    When the primary model responds with HTTP 503 (service unavailable /
+    high demand), the request is automatically retried once using the
+    fallback model specified by ``AI_FALLBACK_MODEL`` (defaults to
+    ``gemini-3.1-flash-lite`` when not set).
     """
+
+    _DEFAULT_FALLBACK_MODEL = "gemini-3.1-flash-lite"
 
     def __init__(self) -> None:
         self._api_key: str = os.getenv("AI_API_KEY")
@@ -47,20 +54,40 @@ class OpenAIClient:
             "AI_BASE_URL"
         ).rstrip("/")
         self._model: str = os.getenv("AI_MODEL")
+        self._fallback_model: str = os.getenv(
+            "AI_FALLBACK_MODEL", self._DEFAULT_FALLBACK_MODEL
+        )
         self._timeout: float = float(os.getenv("AI_TIMEOUT"))
 
     async def __call__(
         self, system_prompt: str, user_prompt: str
     ) -> str:
-        """Send a chat-completions request and return the assistant content."""
+        """Send a chat-completions request and return the assistant content.
+
+        On HTTP 503 from the primary model, automatically retries once
+        with the fallback model (``AI_FALLBACK_MODEL``).
+        """
         if not self._api_key:
             raise RuntimeError(
                 "OPENAI_API_KEY environment variable is not set. "
                 "Set it or inject a mock LLM client."
             )
 
+        return await self._request(system_prompt, user_prompt, self._model)
+
+    async def _request(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model: str,
+    ) -> str:
+        """Perform a single ``/chat/completions`` call with *model*.
+
+        On HTTP 503, retries transparently with ``self._fallback_model``
+        if *model* is not already the fallback.
+        """
         payload: dict[str, Any] = {
-            "model": self._model,
+            "model": model,
             "temperature": 0.2,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -80,6 +107,20 @@ class OpenAIClient:
                 json=payload,
                 headers=headers,
             )
+
+            # On 503 (model overloaded / unavailable), fall back to the
+            # alternative model — but only if we haven't already done so.
+            if response.status_code == 503 and model != self._fallback_model:
+                logger.warning(
+                    "Primary model '%s' returned 503 (service unavailable). "
+                    "Retrying with fallback model '%s'.",
+                    model,
+                    self._fallback_model,
+                )
+                return await self._request(
+                    system_prompt, user_prompt, self._fallback_model
+                )
+
             response.raise_for_status()
 
         data = response.json()
@@ -158,19 +199,27 @@ class TestCaseGeneration:
         Raises
         ------
         RuntimeError
-            If the LLM call fails after the HTTP layer.
+            If the LLM call fails after the HTTP layer.  A 503 from the
+            primary model is handled transparently by ``OpenAIClient``
+            before this layer ever sees it.
         """
         logger.debug("Calling LLM...")
         try:
             return await self._llm(system_prompt, user_prompt)
         except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
             logger.error(
                 "LLM API returned %s: %s",
-                exc.response.status_code,
+                status,
                 exc.response.text[:500],
             )
+            if status == 503:
+                raise RuntimeError(
+                    "LLM API error (503): model is unavailable or experiencing "
+                    "high demand, and the fallback model also failed."
+                ) from exc
             raise RuntimeError(
-                f"LLM API error ({exc.response.status_code})"
+                f"LLM API error ({status})"
             ) from exc
         except httpx.RequestError as exc:
             logger.error("LLM request failed: %s", exc)
