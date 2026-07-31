@@ -15,6 +15,7 @@ import uuid
 from typing import Any
 
 from models.auth import ResolvedAuthScheme
+from models.endpoint import EndpointParameter, ParameterLocation
 from models.llm import GeneratedTestCase
 
 logger = logging.getLogger(__name__)
@@ -167,6 +168,7 @@ class CollectionBuilder:
             label=endpoint_label,
             pt=pt,
             auth_schemes=auth_schemes,
+            endpoint_parameters=test_case.endpoint_parameters,
         )
 
         # ── 2. Negative Looping item ───────────────────────────────────
@@ -177,6 +179,7 @@ class CollectionBuilder:
             label=endpoint_label,
             neg_array=neg_array,
             auth_schemes=auth_schemes,
+            endpoint_parameters=test_case.endpoint_parameters,
         )
 
         return [positive_item, negative_item]
@@ -196,11 +199,17 @@ class CollectionBuilder:
         label: str,
         pt: Any,
         auth_schemes: list[ResolvedAuthScheme] | None = None,
+        endpoint_parameters: list[EndpointParameter] | None = None,
     ) -> dict[str, Any]:
         """Build the happy-path Postman item."""
+        query_params = [
+            p for p in (endpoint_parameters or [])
+            if p.location == ParameterLocation.QUERY
+        ]
         request = self._build_request(
             method, path, base_url, body_override=pt.payload,
             auth_schemes=auth_schemes or [],
+            query_params=query_params,
         )
         item: dict[str, Any] = {
             "name": f"{label} - Positive",
@@ -224,6 +233,7 @@ class CollectionBuilder:
         label: str,
         neg_array: list[dict[str, Any]],
         auth_schemes: list[ResolvedAuthScheme] | None = None,
+        endpoint_parameters: list[EndpointParameter] | None = None,
     ) -> dict[str, Any]:
         """
         Build the single looping Postman item that cycles through every
@@ -235,6 +245,15 @@ class CollectionBuilder:
         that the pre-request script can swap in a different JSON payload
         on every iteration without touching the request definition.
 
+        Query parameters
+        ----------------
+        All known query params are pre-registered in ``url.query`` with
+        ``{{_neg_qp_<name>}}`` placeholder values.  The pre-request script
+        writes the desired invalid value (or the sentinel "__SKIP__") via
+        ``pm.variables.set``, so Postman resolves them at send-time.
+        Using pm.variables instead of mutating pm.request.url is the only
+        reliable approach in the Postman pre-request sandbox.
+
         Loop variable key
         -----------------
         A per-endpoint scoped key (``_neg_queue_<METHOD>_<slug>``) is
@@ -245,6 +264,13 @@ class CollectionBuilder:
         slug = re.sub(r"[^a-zA-Z0-9]", "_", path.strip("/"))
         queue_key = f"_neg_queue_{method}_{slug}"
         item_name = f"{label} - Negative Looping"
+
+        # Collect known query param names so we can register placeholders
+        known_query_params: list[str] = [
+            p.name
+            for p in (endpoint_parameters or [])
+            if p.location == ParameterLocation.QUERY
+        ]
 
         # Serialise the full array as a JSON literal for embedding.
         # neg_array contains NegativeTestScenario Pydantic models, so we must
@@ -259,8 +285,17 @@ class CollectionBuilder:
         # initialise it from the embedded literal. On subsequent runs
         # (looped back by setNextRequest) the variable already holds the
         # remaining items.
+        #
+        # Query-param injection strategy:
+        #   Each known query param has a {{_neg_qp_<name>}} placeholder
+        #   already registered in url.query by _build_request.  We simply
+        #   pm.variables.set() to the desired invalid value, or set the
+        #   sentinel "__SKIP__" when the scenario doesn't touch that param
+        #   (Postman will still send the param with the sentinel value, so
+        #   we DISABLE unknown params by unsetting them instead).
         pre_script = f"""\
         var QUEUE_KEY = "{queue_key}";
+        var KNOWN_QUERY_PARAMS = {json.dumps(known_query_params)};
 
         // Initialise the queue on the first execution
         var queueRaw = pm.variables.get(QUEUE_KEY);
@@ -290,38 +325,46 @@ class CollectionBuilder:
         pm.variables.set("_neg_description",
             scenario ? (scenario.description || "") : "");
 
-        // Apply path parameter overrides
+        // Apply path parameter overrides via pm.variables so the {{name}}
+        // placeholders in the URL path resolve to the invalid values.
         var injectedParamKeys = [];
         if (scenario && scenario.path_params && typeof scenario.path_params === "object") {{
             Object.entries(scenario.path_params).forEach(function(entry) {{
-                var key = entry[0];
-                var val = String(entry[1]);
-                injectedParamKeys.push("path:" + key);
-                pm.variables.set(key, val);
+                pm.variables.set(entry[0], String(entry[1]));
+                injectedParamKeys.push("path:" + entry[0]);
             }});
         }}
 
-        // Apply query parameter overrides (appended after ? in the URL)
-        if (scenario && scenario.query_params && typeof scenario.query_params === "object") {{
-            var queryParams = scenario.query_params;
-            var queryParamsToAdd = [];
-            Object.keys(queryParams).forEach(function(key) {{
-                var val = String(queryParams[key]);
-                injectedParamKeys.push("query:" + key);
-                // Update an existing query param if present, otherwise add new
-                var existing = pm.request.url.query.get(key);
-                if (existing !== null) {{
-                    pm.request.url.query.each(function(param) {{
-                        if (param.key === key) {{ param.value = val; }}
-                    }});
-                }} else {{
-                    queryParamsToAdd.push({{ key: key, value: val }});
+        // Apply query parameter overrides.
+        // Each known query param is pre-registered in url.query with a
+        // {{_neg_qp_<name>}} placeholder.  We set the variable to the
+        // scenario's invalid value, or clear it when the scenario does not
+        // touch that param (Postman omits params whose value resolves to
+        // an empty string, so clearing is effectively removing them).
+        KNOWN_QUERY_PARAMS.forEach(function(name) {{
+            var scenarioVal =
+                scenario && scenario.query_params && scenario.query_params[name] !== undefined
+                    ? String(scenario.query_params[name])
+                    : null;
+            if (scenarioVal !== null) {{
+                pm.variables.set("_neg_qp_" + name, scenarioVal);
+                injectedParamKeys.push("query:" + name);
+            }} else {{
+                // Not overridden — clear so the placeholder sends nothing.
+                pm.variables.unset("_neg_qp_" + name);
+            }}
+        }});
+
+        // Handle query params that the LLM returned but are NOT in the known
+        // list (e.g. the LLM invented a new param name).  Log a warning only.
+        if (scenario && scenario.query_params) {{
+            Object.keys(scenario.query_params).forEach(function(key) {{
+                if (KNOWN_QUERY_PARAMS.indexOf(key) === -1) {{
+                    console.warn("[neg-loop] Unknown query param '" + key + "' — ignored (not in endpoint spec).");
                 }}
             }});
-            if (queryParamsToAdd.length > 0) {{
-                pm.request.url.addQueryParams(queryParamsToAdd);
-            }}
         }}
+
         pm.variables.set("_neg_injected_param_keys", JSON.stringify(injectedParamKeys));
 
         // Save the remaining queue
@@ -333,6 +376,7 @@ class CollectionBuilder:
         # 3. Once empty, clean up all temporary variables.
         post_script = f"""\
         var QUEUE_KEY = "{queue_key}";
+        var KNOWN_QUERY_PARAMS = {json.dumps(known_query_params)};
         var expectedStatus = parseInt(pm.variables.get("_neg_expected_status") || "400", 10);
         var description = pm.variables.get("_neg_description") || "Negative scenario";
 
@@ -341,15 +385,16 @@ class CollectionBuilder:
             pm.response.to.have.status(expectedStatus);
         }});
 
-        // Clean up path-param local variables set by the pre-request script.
-        // This MUST happen after every iteration, not just at queue exhaustion,
-        // so that invalid path values never bleed into the next Postman request.
+        // Clean up path-param and query-param local variables set by the
+        // pre-request script so invalid values never bleed into the next request.
         var injectedKeysRaw = pm.variables.get("_neg_injected_param_keys");
         var injectedKeys = injectedKeysRaw ? JSON.parse(injectedKeysRaw) : [];
         injectedKeys.forEach(function(tagged) {{
             if (tagged.indexOf("path:") === 0) {{
                 pm.variables.unset(tagged.slice(5)); // remove "path:" prefix
             }}
+            // query vars are cleared at the top of each pre-request iteration;
+            // no explicit unset needed here.
         }});
 
         // Check remaining queue
@@ -366,12 +411,22 @@ class CollectionBuilder:
             pm.variables.unset("_neg_expected_status");
             pm.variables.unset("_neg_description");
             pm.variables.unset("_neg_injected_param_keys");
+            // Clean up any leftover query-param placeholder variables
+            KNOWN_QUERY_PARAMS.forEach(function(name) {{
+                pm.variables.unset("_neg_qp_" + name);
+            }});
         }}"""
 
-        # Request: body uses the {{current_negative_payload}} variable
+        # Request: body uses the {{current_negative_payload}} variable.
+        # Query params are pre-registered as {{_neg_qp_<name>}} placeholders.
         request = self._build_request(
             method, path, base_url, body_override=None,
             auth_schemes=auth_schemes or [],
+            query_params=[
+                p for p in (endpoint_parameters or [])
+                if p.location == ParameterLocation.QUERY
+            ],
+            query_var_prefix="_neg_qp_",
         )
         # Override the raw body with the Postman variable template
         if method in ("POST", "PUT", "PATCH") or neg_array:
@@ -405,6 +460,8 @@ class CollectionBuilder:
         base_url: str,
         body_override: dict[str, Any] | list[Any] | None = None,
         auth_schemes: list[ResolvedAuthScheme] | None = None,
+        query_params: list[EndpointParameter] | None = None,
+        query_var_prefix: str = "",
     ) -> dict[str, Any]:
         """
         Build a Postman ``request`` object with method, URL, headers, and body.
@@ -421,6 +478,18 @@ class CollectionBuilder:
             - Query-param-based (api_key_query) → appended to ``url.query``.
             Multiple schemes are all injected (AND semantics — the request
             carries every credential the server may check).
+        query_params : list[EndpointParameter] | None
+            Query parameters declared in the endpoint spec.  Each is added
+            to ``url.query`` as a ``{{<query_var_prefix><name>}}`` Postman
+            variable placeholder so that pre-request scripts can inject
+            values via ``pm.variables.set()`` and they actually appear in
+            the URL sent by Postman.
+        query_var_prefix : str
+            Variable-name prefix to use for the placeholders.  Empty string
+            (default) means ``{{name}}`` — used for the positive test so that
+            the LLM-generated ``pm.variables.set("name", ...)`` resolves
+            correctly.  Pass ``"_neg_qp_"`` for negative tests to avoid
+            collisions with path-param variables of the same name.
         """
         schemes: list[ResolvedAuthScheme] = auth_schemes or []
 
@@ -456,6 +525,19 @@ class CollectionBuilder:
         # Separate header-based vs query-param-based auth
         auth_headers, auth_query_params = self._split_auth_schemes(schemes)
 
+        # Build the full query list: auth query params first, then endpoint
+        # query params registered as {{<prefix><name>}} variable placeholders.
+        all_query_params: list[dict[str, str]] = list(auth_query_params)
+        for qp in (query_params or []):
+            placeholder = f"{{{{{query_var_prefix}{qp.name}}}}}"
+            entry: dict[str, str] = {
+                "key": qp.name,
+                "value": placeholder,
+            }
+            if qp.description:
+                entry["description"] = qp.description
+            all_query_params.append(entry)
+
         url_obj: dict[str, Any] = {
             "raw": f"{base_url}{postman_path}",
             "host": [base_url],
@@ -463,8 +545,8 @@ class CollectionBuilder:
         }
         if path_variables:
             url_obj["variable"] = path_variables
-        if auth_query_params:
-            url_obj["query"] = auth_query_params
+        if all_query_params:
+            url_obj["query"] = all_query_params
 
         request: dict[str, Any] = {
             "method": method,

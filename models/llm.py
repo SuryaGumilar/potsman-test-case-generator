@@ -13,6 +13,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from models.auth import ResolvedAuthScheme
+from models.endpoint import EndpointParameter
 
 
 # Positive test
@@ -132,5 +133,13 @@ class GeneratedTestCase(BaseModel):
             "Fully-resolved auth schemes for this endpoint. "
             "The CollectionBuilder injects the appropriate headers/query-params "
             "based on these entries."
+        ),
+    )
+    endpoint_parameters: list[EndpointParameter] = Field(
+        default_factory=list,
+        description=(
+            "All parameters (query, path, header, cookie) declared for this endpoint. "
+            "Used by CollectionBuilder to inject query-param placeholders into the "
+            "Postman URL so pm.variables.set() calls in scripts actually take effect."
         ),
     )
