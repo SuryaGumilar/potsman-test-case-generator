@@ -22,11 +22,11 @@ logger = logging.getLogger(__name__)
 _METHOD_PRIORITY: dict[HttpMethod, int] = {
     HttpMethod.POST: 0,
     HttpMethod.GET: 1,
-    HttpMethod.PUT: 2,
-    HttpMethod.PATCH: 3,
-    HttpMethod.DELETE: 4,
-    HttpMethod.HEAD: 5,
-    HttpMethod.OPTIONS: 6,
+    HttpMethod.HEAD: 2,
+    HttpMethod.PUT: 3,
+    HttpMethod.PATCH: 4,
+    HttpMethod.OPTIONS: 5,
+    HttpMethod.DELETE: 6,
     HttpMethod.TRACE: 7,
 }
 
