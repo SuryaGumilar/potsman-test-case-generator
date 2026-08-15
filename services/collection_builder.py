@@ -325,8 +325,7 @@ class CollectionBuilder:
         pm.variables.set("_neg_description",
             scenario ? (scenario.description || "") : "");
 
-        // Apply path parameter overrides via pm.variables so the {{name}}
-        // placeholders in the URL path resolve to the invalid values.
+        // Apply path parameter overrides.
         var injectedParamKeys = [];
         if (scenario && scenario.path_params && typeof scenario.path_params === "object") {{
             Object.entries(scenario.path_params).forEach(function(entry) {{
@@ -336,11 +335,6 @@ class CollectionBuilder:
         }}
 
         // Apply query parameter overrides.
-        // Each known query param is pre-registered in url.query with a
-        // {{_neg_qp_<name>}} placeholder.  We set the variable to the
-        // scenario's invalid value, or clear it when the scenario does not
-        // touch that param (Postman omits params whose value resolves to
-        // an empty string, so clearing is effectively removing them).
         KNOWN_QUERY_PARAMS.forEach(function(name) {{
             var scenarioVal =
                 scenario && scenario.query_params && scenario.query_params[name] !== undefined
@@ -380,7 +374,6 @@ class CollectionBuilder:
         var expectedStatus = parseInt(pm.variables.get("_neg_expected_status") || "400", 10);
         var description = pm.variables.get("_neg_description") || "Negative scenario";
 
-        // Assert: response must indicate an error
         pm.test(description + " — status is " + expectedStatus, function () {{
             pm.response.to.have.status(expectedStatus);
         }});
