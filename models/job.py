@@ -9,6 +9,7 @@ JobState     – runtime state held in the in-process job store.
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -205,6 +206,9 @@ class JobState:
         self.zip_filename: str | None = None
         # Written on failure.
         self.error: str | None = None
+        # Monotonic timestamp set when the job reaches a terminal state.
+        # Used by job_store.purge_stale_jobs() to evict old entries.
+        self.finished_at: float = 0.0
 
     # Helpers called by the pipeline background task
     async def push(self, event: StatusEvent) -> None:
@@ -216,6 +220,7 @@ class JobState:
         self.zip_bytes = zip_bytes
         self.zip_filename = zip_filename
         self.status = JobStatus.COMPLETE
+        self.finished_at = time.monotonic()
         await self.push(StatusEvent.complete(job_id))
         await self.queue.put(_SENTINEL)
 
@@ -223,6 +228,7 @@ class JobState:
         """Mark job failed and signal stream end."""
         self.error = detail
         self.status = JobStatus.FAILED
+        self.finished_at = time.monotonic()
         await self.push(StatusEvent.fatal_error(detail, step=step))
         await self.queue.put(_SENTINEL)
 

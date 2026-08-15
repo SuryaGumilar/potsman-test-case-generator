@@ -2,6 +2,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import os
 import socket
 
 import httpx
@@ -41,6 +42,16 @@ MAX_LLM_RETRIES = 3
 
 # Maximum allowed size for an OpenAPI spec (file upload or remote URL fetch)
 MAX_SPEC_SIZE = 1 * 1024 * 1024  # 1 MB
+
+# Maximum wall-clock time (seconds) allowed for a single job end-to-end.
+# Covers the entire pipeline: parsing + all LLM calls + packaging.
+# Configurable via JOB_TIMEOUT env var (default: 30 minutes).
+JOB_TIMEOUT: int = int(os.getenv("JOB_TIMEOUT", 1800))
+
+# Interval (seconds) between SSE keepalive comments sent to the client.
+# Keeps the connection alive through proxies/load-balancers that close
+# idle connections (e.g. Nginx default: 60 s, AWS ALB: 60 s).
+_SSE_KEEPALIVE_INTERVAL: int = 25
 
 
 # SSRF protection
@@ -437,6 +448,39 @@ async def _run_pipeline(
     logger.info("Job %s completed successfully.", job_id)
 
 
+async def _launch_pipeline(
+    job_id: str,
+    spec_bytes: bytes,
+    *,
+    source_label: str = "uploaded file",
+) -> None:
+    """
+    Wrapper that runs ``_run_pipeline`` with a hard wall-clock timeout.
+
+    If the pipeline exceeds ``JOB_TIMEOUT`` seconds the task is cancelled
+    and a ``fatal_error`` SSE event is pushed so the client knows the job
+    timed out rather than receiving a silent hang.
+    """
+    try:
+        await asyncio.wait_for(
+            _run_pipeline(job_id, spec_bytes, source_label=source_label),
+            timeout=JOB_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        logger.error(
+            "Job %s timed out after %d s (JOB_TIMEOUT).", job_id, JOB_TIMEOUT
+        )
+        try:
+            job = get_job(job_id)
+            if job.status == JobStatus.RUNNING:
+                await job.finish_error(
+                    f"Job timed out: generation exceeded the {JOB_TIMEOUT}s limit. "
+                    "Consider splitting your OpenAPI spec into smaller files."
+                )
+        except KeyError:
+            pass  # job was already cleaned up
+
+
 # Endpoints
 @router.post(
     "/generate-tests",
@@ -485,7 +529,9 @@ async def generate_tests(
         )
 
     job_id, _state = create_job()
-    asyncio.create_task(_run_pipeline(job_id, spec_bytes, source_label="uploaded file"))
+    asyncio.create_task(
+        _launch_pipeline(job_id, spec_bytes, source_label="uploaded file")
+    )
     logger.info("Job %s created for file '%s'.", job_id, file.filename)
     return {"job_id": job_id}
 
@@ -614,7 +660,7 @@ async def generate_tests_from_url(
 
     job_id, _state = create_job()
     asyncio.create_task(
-        _run_pipeline(job_id, spec_bytes, source_label=f"spec from URL ({url})")
+        _launch_pipeline(job_id, spec_bytes, source_label=f"spec from URL ({url})")
     )
     logger.info("Job %s created for URL '%s'.", job_id, url)
     return {"job_id": job_id}
@@ -650,7 +696,20 @@ async def stream_status(job_id: str) -> StreamingResponse:
 
     async def event_generator():
         while True:
-            item = await job.queue.get()
+            try:
+                # Use a timeout so we can emit periodic keepalive comments.
+                # SSE comment lines (starting with ':') are ignored by clients
+                # but reset the idle timer on proxies and load balancers.
+                item = await asyncio.wait_for(
+                    job.queue.get(),
+                    timeout=_SSE_KEEPALIVE_INTERVAL,
+                )
+            except asyncio.TimeoutError:
+                # No event arrived within the keepalive window — send a
+                # harmless SSE comment to keep the TCP connection alive.
+                yield ": keepalive\n\n"
+                continue
+
             if job.is_sentinel(item):
                 # Signal the browser that the stream is done
                 yield "event: close\ndata: {}\n\n"
