@@ -189,9 +189,13 @@ class EnvironmentBuilder:
         :class:`CollectionBuilder`.
         """
         placeholders: list[dict[str, Any]] = []
-        schemes: dict[str, Any] = (
-            spec.get("components", {}).get("securitySchemes", {})
-        )
+        raw_schemes = spec.get("components", {}).get("securitySchemes", {})
+
+        # Guard: some parsers return a list instead of a dict; skip gracefully.
+        if isinstance(raw_schemes, list):
+            raw_schemes = {}
+
+        schemes: dict[str, Any] = raw_schemes
 
         resolver = AuthResolver(schemes)
 

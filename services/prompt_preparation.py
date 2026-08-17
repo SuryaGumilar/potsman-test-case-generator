@@ -341,7 +341,16 @@ class PromptPreparation:
             "the object.\n"
             "2. Every string field in `pre_request_script` / `post_request_script` "
             "must be valid JavaScript for the Postman Sandbox.\n"
-            "3. Do NOT use `require()`, `eval()`, `fetch()`, or `XMLHttpRequest`.\n\n"
+            "3. Do NOT use `require()`, `eval()`, `fetch()`, or `XMLHttpRequest`.\n"
+            "4. **JSON encoding — CRITICAL**: `pre_request_script` and "
+            "`post_request_script` are JSON string values. Inside a JSON string "
+            r'every double-quote character MUST be escaped as `\"` '
+            r"(backslash + double-quote). For example, the JavaScript snippet "
+            r'`pm.test("ok", ...)` must appear in the JSON as `pm.test(\"ok\", ...)`. '
+            "Failing to escape quotes produces invalid JSON and your response will be rejected.\n"
+            r"5. **No bare newlines inside JSON strings**: represent line breaks "
+            r"with the two-character sequence `\n` (backslash + n), not an "
+            "actual newline character.\n\n"
 
             "## Required JSON schema\n"
             f"```json\n{schema_str}\n```"

@@ -12,6 +12,12 @@ import re
 from typing import Any, Protocol
 from dotenv import load_dotenv
 
+try:
+    from json_repair import repair_json as _repair_json
+    _JSON_REPAIR_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    _JSON_REPAIR_AVAILABLE = False
+
 load_dotenv()
 
 import httpx
@@ -255,10 +261,29 @@ class TestCaseGeneration:
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"LLM response is not valid JSON: {exc}. "
-                f"Raw (first 300 chars): {text[:300]}"
-            ) from exc
+            # Attempt automatic repair before giving up.
+            # json-repair handles the most common LLM mistake: unescaped
+            # double-quotes inside JavaScript string fields.
+            if _JSON_REPAIR_AVAILABLE:
+                try:
+                    repaired = _repair_json(text, return_objects=False)
+                    data = json.loads(repaired)
+                    logger.warning(
+                        "LLM returned malformed JSON — recovered via json-repair. "
+                        "Original error: %s",
+                        exc,
+                    )
+                except (json.JSONDecodeError, Exception) as repair_exc:
+                    raise ValueError(
+                        f"LLM response is not valid JSON and could not be repaired: {exc}. "
+                        f"Repair error: {repair_exc}. "
+                        f"Raw (first 300 chars): {text[:300]}"
+                    ) from exc
+            else:
+                raise ValueError(
+                    f"LLM response is not valid JSON: {exc}. "
+                    f"Raw (first 300 chars): {text[:300]}"
+                ) from exc
 
         if not isinstance(data, dict):
             raise ValueError(
