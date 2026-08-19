@@ -235,6 +235,58 @@ class TestCaseGeneration:
 
     # Response parsing
     @staticmethod
+    def _coerce_payload_fields(data: dict) -> dict:
+        """
+        Fix a common LLM double-serialization mistake where ``payload`` is
+        emitted as a JSON *string* instead of an inline object/array.
+
+        For example, the LLM might return::
+
+            "payload": "{\"key\": \"value\"}"
+
+        instead of the correct::
+
+            "payload": {"key": "value"}
+
+        ``json_repair`` heals the outer JSON but does not un-stringify nested
+        fields, so this step must run after repair but before Pydantic
+        validation.
+        """
+
+        def _try_parse(value: Any) -> Any:
+            """If *value* is a string that looks like a JSON object/array, parse it."""
+            if not isinstance(value, str):
+                return value
+            stripped = value.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, (dict, list)):
+                        logger.warning(
+                            "LLM double-serialized a 'payload' field — "
+                            "auto-parsed string back to %s.",
+                            type(parsed).__name__,
+                        )
+                        return parsed
+                except json.JSONDecodeError:
+                    pass
+            return value
+
+        # Coerce positive_test.payload
+        positive = data.get("positive_test")
+        if isinstance(positive, dict) and "payload" in positive:
+            positive["payload"] = _try_parse(positive["payload"])
+
+        # Coerce each negative scenario's payload
+        negatives = data.get("negative_tests_array", [])
+        if isinstance(negatives, list):
+            for scenario in negatives:
+                if isinstance(scenario, dict) and "payload" in scenario:
+                    scenario["payload"] = _try_parse(scenario["payload"])
+
+        return data
+
+    @staticmethod
     def _parse_response(raw_response: str) -> LLMTestOutput:
         """
         Extract a ``LLMTestOutput`` from the raw LLM text.
@@ -242,6 +294,7 @@ class TestCaseGeneration:
         Handles common LLM quirks:
         - Strips markdown code fences (```json ... ```).
         - Strips leading/trailing whitespace.
+        - Coerces double-serialized ``payload`` string fields back to objects.
 
         Raises
         ------
@@ -289,6 +342,9 @@ class TestCaseGeneration:
             raise ValueError(
                 f"Expected a JSON object from LLM, got {type(data).__name__}."
             )
+
+        # Fix double-serialized payload fields before Pydantic sees them
+        data = TestCaseGeneration._coerce_payload_fields(data)
 
         # Validate through Pydantic — catches missing keys and wrong types
         try:

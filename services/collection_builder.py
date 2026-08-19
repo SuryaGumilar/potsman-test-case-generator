@@ -93,9 +93,12 @@ class CollectionBuilder:
             else:
                 ungrouped.extend(items)
 
-        # Assemble top-level item list (folders first, then ungrouped)
+        # Assemble top-level item list (folders first, then ungrouped).
+        # Preserve insertion order — the EndpointSorter has already arranged
+        # test_cases in the correct execution sequence (auth-first → CRUD order).
+        # Re-sorting alphabetically here would discard that intentional ordering.
         top_items: list[dict[str, Any]] = []
-        for fname, fitems in sorted(folders.items()):
+        for fname, fitems in folders.items():
             top_items.append({
                 "name": fname,
                 "item": fitems,
@@ -201,7 +204,17 @@ class CollectionBuilder:
         auth_schemes: list[ResolvedAuthScheme] | None = None,
         endpoint_parameters: list[EndpointParameter] | None = None,
     ) -> dict[str, Any]:
-        """Build the happy-path Postman item."""
+        """Build the happy-path Postman item.
+
+        Query-param fallback
+        --------------------
+        The LLM's ``pre_request_script`` is expected to call
+        ``pm.variables.set("name", value)`` for every query param, but may
+        omit some.  We prepend a generated seed script that pre-populates all
+        query params from the spec's ``example`` / ``schema_type`` defaults.
+        The LLM's script runs immediately after and overrides any value it
+        explicitly sets, so LLM values always take precedence.
+        """
         query_params = [
             p for p in (endpoint_parameters or [])
             if p.location == ParameterLocation.QUERY
@@ -216,9 +229,38 @@ class CollectionBuilder:
             "request": request,
             "response": [],
         }
+
         events: list[dict[str, Any]] = []
-        if pt.pre_request_script:
+
+        # Build the fallback seed script when there are query params.
+        # It sets every param to a safe default so the URL is valid even if
+        # the LLM's script omits some. The LLM script runs after and wins.
+        if query_params:
+            fallback_map = self._build_param_fallback_map(query_params)
+            if fallback_map:
+                seed_lines = [
+                    "// Seed query-param defaults — overridden by the script below if set explicitly.",
+                ]
+                for name, val in fallback_map.items():
+                    js_val = json.dumps(str(val))
+                    seed_lines.append(
+                        f"if (pm.variables.get({json.dumps(name)}) === undefined || "
+                        f"pm.variables.get({json.dumps(name)}) === null || "
+                        f"pm.variables.get({json.dumps(name)}) === \"\") {{"
+                    )
+                    seed_lines.append(f"    pm.variables.set({json.dumps(name)}, {js_val});")
+                    seed_lines.append("}")
+                seed_script = "\n".join(seed_lines)
+
+                if pt.pre_request_script:
+                    # Prepend seed, then run LLM script
+                    combined = seed_script + "\n\n" + pt.pre_request_script
+                    events.append(self._build_event("prerequest", combined))
+                else:
+                    events.append(self._build_event("prerequest", seed_script))
+        elif pt.pre_request_script:
             events.append(self._build_event("prerequest", pt.pre_request_script))
+
         if pt.post_request_script:
             events.append(self._build_event("test", pt.post_request_script))
         if events:
@@ -249,7 +291,7 @@ class CollectionBuilder:
         ----------------
         All known query params are pre-registered in ``url.query`` with
         ``{{_neg_qp_<name>}}`` placeholder values.  The pre-request script
-        writes the desired invalid value (or the sentinel "__SKIP__") via
+        writes the desired invalid value (or the valid fallback) via
         ``pm.variables.set``, so Postman resolves them at send-time.
         Using pm.variables instead of mutating pm.request.url is the only
         reliable approach in the Postman pre-request sandbox.
@@ -265,12 +307,24 @@ class CollectionBuilder:
         queue_key = f"_neg_queue_{method}_{slug}"
         item_name = f"{label} - Negative Looping"
 
-        # Collect known query param names so we can register placeholders
+        all_params = endpoint_parameters or []
+
+        # Collect known query/path param names for placeholder registration
         known_query_params: list[str] = [
-            p.name
-            for p in (endpoint_parameters or [])
-            if p.location == ParameterLocation.QUERY
+            p.name for p in all_params if p.location == ParameterLocation.QUERY
         ]
+        known_path_params: list[str] = [
+            p.name for p in all_params if p.location == ParameterLocation.PATH
+        ]
+
+        # Build fallback value maps from the spec (example → schema_type default)
+        # These are used when the LLM omits a param value in a scenario.
+        fallback_query = self._build_param_fallback_map(
+            [p for p in all_params if p.location == ParameterLocation.QUERY]
+        )
+        fallback_path = self._build_param_fallback_map(
+            [p for p in all_params if p.location == ParameterLocation.PATH]
+        )
 
         # Serialise the full array as a JSON literal for embedding.
         # neg_array contains NegativeTestScenario Pydantic models, so we must
@@ -286,16 +340,16 @@ class CollectionBuilder:
         # (looped back by setNextRequest) the variable already holds the
         # remaining items.
         #
-        # Query-param injection strategy:
-        #   Each known query param has a {{_neg_qp_<name>}} placeholder
-        #   already registered in url.query by _build_request.  We simply
-        #   pm.variables.set() to the desired invalid value, or set the
-        #   sentinel "__SKIP__" when the scenario doesn't touch that param
-        #   (Postman will still send the param with the sentinel value, so
-        #   we DISABLE unknown params by unsetting them instead).
+        # Fallback strategy for untouched params:
+        #   If the LLM only specifies the one param being tested (and omits
+        #   the rest), we fall back to the spec-provided example values so
+        #   the request stays valid everywhere except the targeted param.
         pre_script = f"""\
         var QUEUE_KEY = "{queue_key}";
         var KNOWN_QUERY_PARAMS = {json.dumps(known_query_params)};
+        var KNOWN_PATH_PARAMS = {json.dumps(known_path_params)};
+        var FALLBACK_QUERY_PARAMS = {json.dumps(fallback_query)};
+        var FALLBACK_PATH_PARAMS = {json.dumps(fallback_path)};
 
         // Initialise the queue on the first execution
         var queueRaw = pm.variables.get(QUEUE_KEY);
@@ -325,16 +379,28 @@ class CollectionBuilder:
         pm.variables.set("_neg_description",
             scenario ? (scenario.description || "") : "");
 
-        // Apply path parameter overrides.
+        // Apply path parameter values.
+        // Use the LLM-provided value when present; fall back to the spec
+        // example so the URL stays resolvable even for untouched params.
         var injectedParamKeys = [];
-        if (scenario && scenario.path_params && typeof scenario.path_params === "object") {{
-            Object.entries(scenario.path_params).forEach(function(entry) {{
-                pm.variables.set(entry[0], String(entry[1]));
-                injectedParamKeys.push("path:" + entry[0]);
-            }});
-        }}
+        KNOWN_PATH_PARAMS.forEach(function(name) {{
+            var scenarioVal =
+                scenario && scenario.path_params && scenario.path_params[name] !== undefined
+                    ? String(scenario.path_params[name])
+                    : null;
+            if (scenarioVal !== null) {{
+                pm.variables.set(name, scenarioVal);
+                injectedParamKeys.push("path:" + name);
+            }} else if (FALLBACK_PATH_PARAMS[name] !== undefined) {{
+                // LLM omitted this path param — use spec fallback so URL resolves
+                pm.variables.set(name, String(FALLBACK_PATH_PARAMS[name]));
+                // Not pushed to injectedParamKeys so it won't be unset after the request
+            }}
+        }});
 
-        // Apply query parameter overrides.
+        // Apply query parameter values.
+        // Use the LLM-provided value when present; fall back to the spec
+        // example so the other params remain valid and don't break the request.
         KNOWN_QUERY_PARAMS.forEach(function(name) {{
             var scenarioVal =
                 scenario && scenario.query_params && scenario.query_params[name] !== undefined
@@ -343,8 +409,11 @@ class CollectionBuilder:
             if (scenarioVal !== null) {{
                 pm.variables.set("_neg_qp_" + name, scenarioVal);
                 injectedParamKeys.push("query:" + name);
+            }} else if (FALLBACK_QUERY_PARAMS[name] !== undefined) {{
+                // LLM omitted this query param — use spec fallback to keep request valid
+                pm.variables.set("_neg_qp_" + name, String(FALLBACK_QUERY_PARAMS[name]));
             }} else {{
-                // Not overridden — clear so the placeholder sends nothing.
+                // No fallback available — clear the placeholder
                 pm.variables.unset("_neg_qp_" + name);
             }}
         }});
@@ -444,6 +513,35 @@ class CollectionBuilder:
                 self._build_event("test", post_script),
             ],
         }
+
+    # Request object
+    @staticmethod
+    def _build_param_fallback_map(
+        params: list[EndpointParameter],
+    ) -> dict[str, Any]:
+        """
+        Build a ``{name: value}`` dict of safe fallback values for a list
+        of parameters, used as a code-level safety net when the LLM fails
+        to include a param value in a negative scenario.
+
+        Priority: spec ``example`` field → type-based default
+        (1 for integer/number, "test" for string, True for boolean).
+        """
+        _TYPE_DEFAULTS: dict[str, Any] = {
+            "integer": 1,
+            "number": 1.0,
+            "boolean": True,
+            "string": "test",
+        }
+        result: dict[str, Any] = {}
+        for p in params:
+            if p.example is not None:
+                result[p.name] = p.example
+            elif p.schema_type and p.schema_type in _TYPE_DEFAULTS:
+                result[p.name] = _TYPE_DEFAULTS[p.schema_type]
+            else:
+                result[p.name] = "1"  # safe universal fallback
+        return result
 
     # Request object
     def _build_request(

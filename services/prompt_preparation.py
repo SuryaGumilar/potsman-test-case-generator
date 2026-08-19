@@ -118,20 +118,28 @@ _OUTPUT_SCHEMA: dict[str, Any] = {
                     "path_params": {
                         "type": ["object", "null"],
                         "description": (
-                            "Invalid path parameter overrides. "
+                            "Path parameter values for this scenario. "
                             "Keys MUST be parameter names whose 'In' column is 'path' "
                             "(i.e. they appear as {name} in the URL template). "
-                            "Example: {\"user_id\": \"abc\", \"order_id\": -1}. "
-                            "Omit or set to null when the scenario does not mutate path parameters."
+                            "INCLUDE ALL path parameters declared for this endpoint — "
+                            "set the one being tested to an invalid value, and set every "
+                            "other path parameter to a valid example value from the Parameters table. "
+                            "Example (testing invalid order_id, user_id is valid): "
+                            "{\"user_id\": 42, \"order_id\": -1}. "
+                            "Set to null ONLY when the scenario does not involve path parameters at all."
                         ),
                     },
                     "query_params": {
                         "type": ["object", "null"],
                         "description": (
-                            "Invalid query parameter overrides. "
+                            "Query parameter values for this scenario. "
                             "Keys MUST be parameter names whose 'In' column is 'query'. "
-                            "Example: {\"page\": -1, \"limit\": \"abc\"}. "
-                            "Omit or set to null when the scenario does not mutate query parameters."
+                            "INCLUDE ALL query parameters declared for this endpoint — "
+                            "set the one being tested to an invalid value, and set every "
+                            "other query parameter to a valid example value from the Parameters table. "
+                            "Example (testing invalid page, limit is valid): "
+                            "{\"page\": -1, \"limit\": 10}. "
+                            "Set to null ONLY when the scenario does not involve query parameters at all."
                         ),
                     },
                     "expected_status": {
@@ -313,10 +321,12 @@ class PromptPreparation:
             "Use the **'In'** column in the Parameters table to decide which field to populate:\n\n"
             "- **`path_params`** — for parameters whose 'In' = `path` "
             "  (they appear as `{name}` in the URL template, e.g. `/users/{user_id}`). "
-            "  Use invalid values such as a non-numeric ID or a negative integer.\n"
+            "  Set the targeted param to an invalid value (e.g. non-numeric ID, negative integer); "
+            "  set ALL other path params to their valid example values.\n"
             "- **`query_params`** — for parameters whose 'In' = `query` "
             "  (appended after `?` in the URL, e.g. `?page=1`). "
-            "  Use invalid values such as negative numbers, empty strings, or wrong types.\n"
+            "  Set the targeted param to an invalid value (e.g. negative number, empty string, wrong type); "
+            "  set ALL other query params to their valid example values.\n"
             "- **`payload`** — for the JSON request body (POST, PUT, PATCH). "
             "  Mutate with wrong types, missing required fields, or out-of-range values.\n\n"
             "Rules per endpoint type:\n"
@@ -329,12 +339,15 @@ class PromptPreparation:
             "Each entry MUST have:\n"
             "- `description` — one sentence explaining what makes this input invalid.\n"
             "- `payload` — the bad-input request body dict, or `null`.\n"
-            "- `path_params` — dict of path parameter name → invalid value, or `null`.\n"
-            "- `query_params` — dict of query parameter name → invalid value, or `null`.\n"
+            "- `path_params` — dict containing **ALL** path params (invalid target + valid others), or `null` if not applicable.\n"
+            "- `query_params` — dict containing **ALL** query params (invalid target + valid others), or `null` if not applicable.\n"
             "- `expected_status` — the HTTP status the API should return "
             "  (typically 400, 401, 403, 404, 422, or 429).\n\n"
             "> **CRITICAL**: Never put path-parameter names in `query_params` or vice versa. "
-            "  Always check the 'In' column in the Parameters table.\n\n"
+            "  Always check the 'In' column in the Parameters table.\n"
+            "> **CRITICAL**: When `path_params` or `query_params` is not null, it MUST contain "
+            "  ALL parameters of that type declared for the endpoint — not just the invalid one. "
+            "  Use valid example values from the Parameters table for the untouched ones.\n\n"
 
             "## Hard rules\n"
             "1. Return **only** the JSON — no markdown fences, no prose outside "

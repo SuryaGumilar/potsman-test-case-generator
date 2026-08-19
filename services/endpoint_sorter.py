@@ -40,7 +40,7 @@ _AUTH_KEYWORDS: set[str] = {
     "token", "tokens",
     "authenticate", "authentication", "auth",
     "oauth", "authorize", "authorise",
-    "session", "sessions",
+    "session", "sessions", "users", "user",
 }
 
 
