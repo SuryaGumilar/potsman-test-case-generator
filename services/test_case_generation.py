@@ -254,11 +254,25 @@ class TestCaseGeneration:
         """
 
         def _try_parse(value: Any) -> Any:
-            """If *value* is a string that looks like a JSON object/array, parse it."""
+            """Coerce a string ``payload`` to a native type or ``None``.
+
+            The LLM makes two distinct mistakes:
+
+            1. **Double-serialization** – ``payload`` is a JSON-escaped string
+               whose content *is* a valid object/array (e.g. ``"{\"k\": 1}"``).
+               → parse it back to a dict/list.
+
+            2. **Bare string** – ``payload`` is a plain English phrase like
+               ``"invalid-string-body"`` that cannot be represented as a
+               Postman JSON body.
+               → drop to ``None`` so the negative test still runs without a
+               body override, rather than failing schema validation entirely.
+            """
             if not isinstance(value, str):
                 return value
             stripped = value.strip()
             if stripped.startswith(("{", "[")):
+                # First attempt: direct parse (clean double-serialization)
                 try:
                     parsed = json.loads(stripped)
                     if isinstance(parsed, (dict, list)):
@@ -270,7 +284,29 @@ class TestCaseGeneration:
                         return parsed
                 except json.JSONDecodeError:
                     pass
-            return value
+
+                # Second attempt: repair then parse (truncated/malformed JSON string)
+                if _JSON_REPAIR_AVAILABLE:
+                    try:
+                        repaired = _repair_json(stripped, return_objects=False)
+                        parsed = json.loads(repaired)
+                        if isinstance(parsed, (dict, list)):
+                            logger.warning(
+                                "LLM double-serialized a 'payload' field with "
+                                "malformed/truncated JSON — repaired and parsed back to %s.",
+                                type(parsed).__name__,
+                            )
+                            return parsed
+                    except (json.JSONDecodeError, Exception):
+                        pass
+
+            # Any remaining string cannot be used as a JSON body — drop it.
+            logger.warning(
+                "LLM set 'payload' to a bare string (%r) — "
+                "coercing to None so the test is not skipped entirely.",
+                value[:80],
+            )
+            return None
 
         # Coerce positive_test.payload
         positive = data.get("positive_test")
