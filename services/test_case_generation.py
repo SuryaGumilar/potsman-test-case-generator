@@ -47,9 +47,10 @@ class OpenAIClient:
     Calls an OpenAI-compatible ``/chat/completions`` endpoint.
 
     When the primary model responds with HTTP 503 (service unavailable /
-    high demand), the request is automatically retried once using the
-    fallback model specified by ``AI_FALLBACK_MODEL`` (defaults to
-    ``gemini-3.1-flash-lite`` when not set).
+    high demand) **or HTTP 429 (rate-limit / LLM quota exhausted)**, the
+    request is automatically retried once using the fallback model specified
+    by ``AI_FALLBACK_MODEL`` (defaults to ``gemini-3.1-flash-lite`` when not
+    set).
     """
 
     _DEFAULT_FALLBACK_MODEL = "gemini-3.1-flash-lite"
@@ -70,7 +71,7 @@ class OpenAIClient:
     ) -> str:
         """Send a chat-completions request and return the assistant content.
 
-        On HTTP 503 from the primary model, automatically retries once
+        On HTTP 503 or 429 from the primary model, automatically retries once
         with the fallback model (``AI_FALLBACK_MODEL``).
         """
         if not self._api_key:
@@ -89,7 +90,7 @@ class OpenAIClient:
     ) -> str:
         """Perform a single ``/chat/completions`` call with *model*.
 
-        On HTTP 503, retries transparently with ``self._fallback_model``
+        On HTTP 503 or 429, retries transparently with ``self._fallback_model``
         if *model* is not already the fallback.
         """
         payload: dict[str, Any] = {
@@ -114,13 +115,21 @@ class OpenAIClient:
                 headers=headers,
             )
 
-            # On 503 (model overloaded / unavailable), fall back to the
-            # alternative model — but only if we haven't already done so.
-            if response.status_code == 503 and model != self._fallback_model:
+            # On 503 (model overloaded / unavailable) or 429 (rate-limit /
+            # LLM quota exhausted), fall back to the alternative model —
+            # but only if we haven't already done so.
+            if (
+                response.status_code in {429, 503}
+                and model != self._fallback_model
+            ):
                 logger.warning(
-                    "Primary model '%s' returned 503 (service unavailable). "
+                    "Primary model '%s' returned %s (%s). "
                     "Retrying with fallback model '%s'.",
                     model,
+                    response.status_code,
+                    "rate-limited / LLM exhausted"
+                    if response.status_code == 429
+                    else "service unavailable",
                     self._fallback_model,
                 )
                 return await self._request(
@@ -205,8 +214,8 @@ class TestCaseGeneration:
         Raises
         ------
         RuntimeError
-            If the LLM call fails after the HTTP layer.  A 503 from the
-            primary model is handled transparently by ``OpenAIClient``
+            If the LLM call fails after the HTTP layer.  A 503 or 429 from
+            the primary model is handled transparently by ``OpenAIClient``
             before this layer ever sees it.
         """
         logger.debug("Calling LLM...")
@@ -219,10 +228,15 @@ class TestCaseGeneration:
                 status,
                 exc.response.text[:500],
             )
-            if status == 503:
+            if status in {429, 503}:
+                label = (
+                    "rate-limited / LLM quota exhausted"
+                    if status == 429
+                    else "model is unavailable or experiencing high demand"
+                )
                 raise RuntimeError(
-                    "LLM API error (503): model is unavailable or experiencing "
-                    "high demand, and the fallback model also failed."
+                    f"LLM API error ({status}): {label}, "
+                    "and the fallback model also failed."
                 ) from exc
             raise RuntimeError(
                 f"LLM API error ({status})"
