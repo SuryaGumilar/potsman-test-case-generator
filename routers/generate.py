@@ -400,7 +400,7 @@ async def _run_pipeline(
             PipelineStep.LLM_LOOP,
             f"Generated test cases for {len(generated_cases)}/{total} endpoint(s)"
             + (
-                f" ({len(failed_endpoints)} skipped)."
+                f" ({len(failed_endpoints)} skipped: {', '.join(failed_endpoints)})."
                 if failed_endpoints
                 else "."
             ),
