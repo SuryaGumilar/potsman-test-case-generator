@@ -297,7 +297,7 @@ class PromptPreparation:
             "  * Must include `pm.test()` assertions for:\n"
             "    – The expected success status code.\n"
             "    – Response body shape / key fields.\n"
-            "    – When relevant, check header Content-Type to include 'application/json'.\n"
+            "    – When relevant, assert the Content-Type header using to.include() and choose the appropriate expected media type based on the endpoint context or response.\n"
             "  * **Variable naming — CRITICAL**: when persisting values for\n"
             "    downstream requests use `pm.environment.set(\"key\", value)` where\n"
             "    the key name MUST match exactly:\n"
