@@ -360,6 +360,7 @@ async def _run_pipeline(
             step=PipelineStep.PARSE_SPEC,
         )
         return
+
     await job.push(
         StatusEvent.step_done(
             PipelineStep.PARSE_SPEC,

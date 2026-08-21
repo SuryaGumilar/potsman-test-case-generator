@@ -16,6 +16,9 @@ _VALID_HTTP_METHODS = frozenset(
     {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
 )
 
+# Maximum number of (path, method) endpoint pairs allowed per spec
+MAX_ENDPOINTS = 150
+
 
 class OpenAPIValidator:
     """
@@ -28,6 +31,7 @@ class OpenAPIValidator:
     6. Each path item contains only valid HTTP method keys
        (plus allowed non-method keys like ``summary``, ``parameters``, etc.).
     7. Each operation has a ``responses`` mapping.
+    8. Total (path, method) endpoint count does not exceed ``MAX_ENDPOINTS``.
     """
 
     # Non-method keys allowed at the path-item level per the spec
@@ -89,7 +93,7 @@ class OpenAPIValidator:
     def _check_paths(self, spec: dict[str, Any]) -> None:
         """
         Validate the ``paths`` object and the structure of each path item
-        and its operations.
+        and its operations.  Also enforces the ``MAX_ENDPOINTS`` limit.
         """
         paths = spec.get("paths")
         if paths is None:
@@ -105,6 +109,23 @@ class OpenAPIValidator:
 
         for path, path_item in paths.items():
             self._validate_single_path(path, path_item)
+
+        # Count total (path, method) pairs — mirrors how OpenAPIParser counts
+        endpoint_count = sum(
+            1
+            for path_item in paths.values()
+            if isinstance(path_item, dict)
+            for key in path_item
+            if key in _VALID_HTTP_METHODS
+        )
+        if endpoint_count > MAX_ENDPOINTS:
+            raise ValueError(
+                f"Spec contains {endpoint_count} endpoint(s), which exceeds "
+                f"the {MAX_ENDPOINTS}-endpoint limit. "
+                "Please split your OpenAPI spec into smaller files and "
+                "generate test cases for each part separately."
+            )
+        logger.debug("Endpoint count: %d (limit: %d).", endpoint_count, MAX_ENDPOINTS)
 
     def _validate_single_path(
         self, path: str, path_item: Any
