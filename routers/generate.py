@@ -53,6 +53,35 @@ JOB_TIMEOUT: int = int(os.getenv("JOB_TIMEOUT", 1800))
 # idle connections (e.g. Nginx default: 60 s, AWS ALB: 60 s).
 _SSE_KEEPALIVE_INTERVAL: int = 25
 
+# ---------------------------------------------------------------------------
+# Global LLM rate limiter
+# ---------------------------------------------------------------------------
+import time as _time
+
+_LLM_RATE_LOCK: asyncio.Lock = asyncio.Lock()
+_LLM_LAST_CALL: float = 0.0          # monotonic timestamp of the last LLM call
+_LLM_MIN_INTERVAL: float = float(os.getenv("LLM_MIN_INTERVAL", 4.5))  # seconds
+
+
+async def _llm_rate_limit_wait() -> None:
+    """
+    Acquire the global LLM rate-limit lock, sleep for however long is still
+    needed to honour ``_LLM_MIN_INTERVAL``, stamp the new call time, then
+    release the lock.
+
+    The actual LLM network call must happen *outside* this function (and
+    therefore outside the lock) so that the lock is held only for the
+    scheduling decision, not for the full round-trip duration.
+    """
+    global _LLM_LAST_CALL
+    async with _LLM_RATE_LOCK:
+        now = _time.monotonic()
+        gap = _LLM_MIN_INTERVAL - (now - _LLM_LAST_CALL)
+        if gap > 0:
+            logger.debug("Global LLM rate limiter: waiting %.2f s…", gap)
+            await asyncio.sleep(gap)
+        _LLM_LAST_CALL = _time.monotonic()
+
 
 # SSRF protection
 # Networks that must never be reached from this service
@@ -193,6 +222,11 @@ async def _generate_with_retries(
                     method, path, index, total, attempt, last_error
                 )
             )
+
+        # Honour the global rate limit before every LLM attempt (including
+        # retries).  The wait happens inside the lock so concurrent jobs
+        # take turns rather than racing against the quota.
+        await _llm_rate_limit_wait()
 
         # LLM call
         try:
@@ -372,13 +406,6 @@ async def _run_pipeline(
             failed_endpoints.append(
                 f"{endpoint.method.value.upper()} {endpoint.path}"
             )
-
-        # Cooldown between LLM calls to avoid rate-limiting
-        if i < total:
-            logger.info(
-                "Waiting 5 s before processing next endpoint (%d/%d done)…", i, total
-            )
-            await asyncio.sleep(5)
 
     if not generated_cases:
         await job.finish_error(
